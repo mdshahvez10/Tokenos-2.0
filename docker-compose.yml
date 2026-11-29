@@ -1,0 +1,80 @@
+# docker compose up --build
+#   API        http://localhost:8000/docs
+#   Dashboard  http://localhost:8501
+#   MCP        http://localhost:8100/mcp   (long-lived sandbox copy for exploration)
+x-app: &app
+  build:
+    context: .
+    args:
+      GIT_COMMIT: ${GIT_COMMIT:-unknown}
+  image: tokenos:${TOKENOS_IMAGE_TAG:-local}
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    TOKENOS_DATABASE_URL: postgresql://tokenos:${POSTGRES_PASSWORD:-tokenos}@postgres:5432/tokenos
+    TOKENOS_REDIS_URL: redis://redis:6379/0
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  postgres:
+    # pgvector image so v0.2 embeddings need no migration of infrastructure.
+    # UNVERIFIED tag: if it fails to pull, use pgvector/pgvector:pg17 or postgres:18.
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_DB: tokenos
+      POSTGRES_USER: tokenos
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tokenos}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tokenos -d tokenos"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    command: ["uvicorn", "apps.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports: ["8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "tokenos.queue"]
+
+  mcp-commerce:
+    <<: *app
+    command: ["python", "-m", "tokenos.envs.commerce.server"]
+    environment:
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8100"
+    ports: ["8100:8100"]
+    depends_on: []
+
+  dashboard:
+    <<: *app
+    command: ["streamlit", "run", "apps/dashboard/app.py", "--server.address", "0.0.0.0", "--server.port", "8501", "--server.headless", "true"]
+    ports: ["8501:8501"]
+
+volumes:
+  pgdata:
