@@ -54,7 +54,7 @@ jobs:
           name: smoke-results
           path: results/ci-smoke
 
-   docker:
+  docker:
     needs: test
     runs-on: ubuntu-latest
     steps:
