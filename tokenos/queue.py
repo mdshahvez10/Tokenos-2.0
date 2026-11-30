@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 
 import redis
 
@@ -21,8 +22,19 @@ from tokenos.storage.db import Store
 log = logging.getLogger("tokenos.worker")
 
 
+BLPOP_TIMEOUT_S = 5
+
+
 def get_redis() -> redis.Redis:
-    return redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
+    # BLPOP blocks for up to BLPOP_TIMEOUT_S, so the socket read timeout must be longer,
+    # otherwise redis-py raises TimeoutError on an idle queue.
+    return redis.Redis.from_url(
+        get_settings().redis_url,
+        decode_responses=True,
+        socket_timeout=BLPOP_TIMEOUT_S + 25,
+        socket_connect_timeout=5,
+        health_check_interval=30,
+    )
 
 
 def enqueue(run_id: str, request: RunRequest) -> None:
@@ -40,7 +52,12 @@ def main() -> None:
     settings, store, r = get_settings(), Store(), get_redis()
     log.info("worker listening on %s", settings.queue_name)
     while True:
-        item = r.blpop([settings.queue_name], timeout=5)
+        try:
+            item = r.blpop([settings.queue_name], timeout=BLPOP_TIMEOUT_S)
+        except (redis.TimeoutError, redis.ConnectionError) as exc:
+            log.warning("redis unavailable (%s); retrying in 2s", exc)
+            time.sleep(2)
+            continue
         if item is None:
             continue
         try:
