@@ -1,0 +1,3 @@
+mode,runs,successes,success_rate,total_tokens,tokens_per_success,cost_usd,cost_per_success_usd,cache_hit_ratio,latency_p50_ms,latency_p95_ms,mean_tool_recall
+baseline,141,141,1.0,848017,6014.3,0.086486,0.00061338,0.6915,5327.5,11333.1,1.0
+tokenos,141,141,1.0,488613,3465.3,0.103083,0.00073109,0.1675,5651.6,10594.1,1.0
