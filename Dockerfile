@@ -13,6 +13,7 @@ RUN pip install -r requirements.lock
 COPY pyproject.toml README.md ./
 COPY tokenos ./tokenos
 COPY apps ./apps
+COPY .streamlit ./.streamlit
 RUN pip install --no-deps . && useradd --create-home --uid 10001 app && chown -R app /app
 
 ARG GIT_COMMIT=unknown

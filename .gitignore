@@ -3,8 +3,11 @@ __pycache__/
 *.pyc
 .env
 *.db
-results/*
-!results/.gitkeep
+# Keep named evaluation results (e.g. results/luna-v0.1); ignore throwaway ones.
+results/eval-*/
+results/ci-smoke/
+results/v0.2-mock-sweep/
+build/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/

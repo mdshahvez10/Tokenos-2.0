@@ -1,8 +1,9 @@
 """Commerce sandbox exposed as an MCP server (MCP spec 2026-07-28, Python SDK v2).
 
-`build_server(state)` gives each run an isolated, in-process server so runs never
-share state. `python -m tokenos.envs.commerce.server` serves a long-lived copy
-over streamable HTTP for manual exploration and external MCP clients.
+`build_server(state)` builds the commerce server alone. Benchmark runs use
+`tokenos.envs.catalog.build_servers`, which adds CRM, calendar and distractors.
+`python -m tokenos.envs.commerce.server` serves the whole sandbox over streamable
+HTTP (MCP_CATALOG_SIZE sets how many tools) for exploring with any MCP client.
 """
 
 from __future__ import annotations
@@ -140,7 +141,11 @@ def build_server(state: CommerceState) -> MCPServer:
 
 
 def main() -> None:
-    srv = build_server(CommerceState())
+    # Serve the whole v0.2 sandbox (all domains, optional distractors) on one MCP endpoint.
+    from tokenos.envs.catalog import CORE_SIZE, build_combined_server
+    from tokenos.envs.sandbox import SandboxState
+
+    srv = build_combined_server(SandboxState(), int(os.getenv("MCP_CATALOG_SIZE", str(CORE_SIZE))))
     srv.run(
         "streamable-http",
         host=os.getenv("MCP_HOST", "0.0.0.0"),

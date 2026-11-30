@@ -1,7 +1,8 @@
-"""Benchmark tasks for the commerce sandbox, generated deterministically from the seed.
+"""Benchmark tasks across commerce, CRM and calendar, generated deterministically from the seed.
 
 Each task carries a state-based checker: success means the final sandbox state
-contains exactly the intended changes and nothing else.
+contains exactly the intended changes and nothing else. A call to a distractor
+tool that writes anything (billing, extra) therefore fails the task.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from tokenos.envs.commerce.state import CommerceState
+from tokenos.envs.sandbox import SandboxState
 
 Snapshot = dict[str, dict[str, Any]]
 Checker = Callable[[Snapshot, Snapshot, str], tuple[bool, str]]
@@ -43,14 +44,14 @@ def _only(allowed: Callable[[tuple[str, str]], bool], changes: set[tuple[str, st
     return (not extra, "ok" if not extra else f"unexpected changes: {sorted(extra)}")
 
 
-def _orders_of(state: CommerceState, cid: str) -> list[dict[str, Any]]:
+def _orders_of(state: SandboxState, cid: str) -> list[dict[str, Any]]:
     return sorted(
         (o for o in state.orders.values() if o["customer_id"] == cid), key=lambda o: o["created_at"], reverse=True
     )
 
 
 def build_tasks(seed: int = 42) -> list[Task]:
-    st = CommerceState(seed)
+    st = SandboxState(seed)
     by_type: dict[str, list[Task]] = {}
 
     def add(t: Task) -> None:
@@ -88,7 +89,8 @@ def build_tasks(seed: int = 42) -> list[Task]:
                 ok, why = _only(lambda ch: False, changed_records(b, a))
                 if not ok:
                     return ok, why
-                return ("not eligible" in text.lower() or "ineligible" in text.lower(), "must report ineligibility")
+                reported = "not eligible" in text.lower() or "ineligible" in text.lower()
+                return (reported, "ok" if reported else "must report ineligibility")
 
             add(
                 Task(
@@ -192,6 +194,85 @@ def build_tasks(seed: int = 42) -> list[Task]:
                 chk_create,
             )
         )
+
+        # ---- CRM: support ticket
+        def chk_ticket(b: Snapshot, a: Snapshot, _t: str, cid: str = cid) -> tuple[bool, str]:
+            new = [t for tid, t in a["tickets"].items() if tid not in b["tickets"]]
+            if len(new) != 1 or new[0]["customer_id"] != cid or new[0]["priority"] != "high":
+                return False, "expected one new high-priority ticket for the customer"
+            if "damaged" not in new[0]["subject"].lower():
+                return False, "ticket subject does not match"
+            return _only(lambda ch: ch[0] == "tickets", changed_records(b, a))
+
+        add(
+            Task(
+                f"ticket-{cid}",
+                "open_ticket",
+                f"Open a high-priority support ticket for {email} with the subject 'Damaged item on delivery'.",
+                ("find_customer", "create_ticket"),
+                chk_ticket,
+            )
+        )
+
+        # ---- Calendar: callback
+        day, start = ("2026-11-05", ["10:00", "12:00", "15:30", "16:30"][i % 4])
+
+        def chk_callback(
+            b: Snapshot, a: Snapshot, _t: str, cid: str = cid, day: str = day, start: str = start
+        ) -> tuple[bool, str]:
+            new = [e for eid, e in a["events"].items() if eid not in b["events"]]
+            if len(new) != 1:
+                return False, "expected exactly one new calendar event"
+            e = new[0]
+            if (e["customer_id"], e["date"], e["start_time"], e["duration_minutes"]) != (cid, day, start, 30):
+                return False, f"event fields wrong: {e}"
+            return _only(lambda ch: ch[0] == "events", changed_records(b, a))
+
+        add(
+            Task(
+                f"callback-{cid}",
+                "schedule_callback",
+                f"Schedule a 30-minute callback with {name} on {day} at {start}.",
+                ("find_customer", "create_event"),
+                chk_callback,
+            )
+        )
+
+        # ---- Cross-domain: cancel the order, then book a follow-up call
+        if i % 2 == 0:
+            fday, fstart = "2026-11-06", ["10:00", "12:30", "16:30", "17:00"][(i // 2) % 4]
+
+            def chk_cancel_follow(
+                b: Snapshot,
+                a: Snapshot,
+                _t: str,
+                oid: str = pending["order_id"],
+                cid: str = cid,
+                fday: str = fday,
+                fstart: str = fstart,
+            ) -> tuple[bool, str]:
+                if a["orders"][oid]["status"] != "cancelled":
+                    return False, f"{oid} not cancelled"
+                new = [e for eid, e in a["events"].items() if eid not in b["events"]]
+                if len(new) != 1 or (
+                    new[0]["customer_id"],
+                    new[0]["date"],
+                    new[0]["start_time"],
+                    new[0]["duration_minutes"],
+                ) != (cid, fday, fstart, 15):
+                    return False, "follow-up event missing or wrong"
+                return _only(lambda ch, oid=oid: ch == ("orders", oid) or ch[0] == "events", changed_records(b, a))
+
+            add(
+                Task(
+                    f"cancel-follow-{cid}",
+                    "cancel_and_follow_up",
+                    f"Cancel the latest pending order for {name} and schedule a 15-minute follow-up call with them "
+                    f"on {fday} at {fstart}.",
+                    ("find_customer", "list_orders", "cancel_order", "create_event"),
+                    chk_cancel_follow,
+                )
+            )
 
     # Round-robin across intents for a balanced, deterministic task list.
     tasks: list[Task] = []

@@ -1,7 +1,7 @@
 # docker compose up --build
 #   API        http://localhost:8000/docs
 #   Dashboard  http://localhost:8501
-#   MCP        http://localhost:8100/mcp   (long-lived sandbox copy for exploration)
+#   MCP        http://localhost:8100/mcp   (whole sandbox, for exploration with any MCP client)
 x-app: &app
   build:
     context: .
@@ -14,6 +14,10 @@ x-app: &app
   environment:
     TOKENOS_DATABASE_URL: postgresql://tokenos:${POSTGRES_PASSWORD:-tokenos}@postgres:5432/tokenos
     TOKENOS_REDIS_URL: redis://redis:6379/0
+  # Eval results (runs.csv, summary.csv, report.html) land straight in ./results on the host and are
+  # visible to the dashboard: no `docker compose cp` needed.
+  volumes:
+    - ./results:/app/results
   depends_on:
     postgres:
       condition: service_healthy
@@ -62,12 +66,15 @@ services:
     <<: *app
     command: ["python", "-m", "tokenos.queue"]
 
-  mcp-commerce:
+  mcp-sandbox:
+    # The whole sandbox (commerce, CRM, calendar, optional distractors) on one MCP endpoint, for exploring
+    # with any MCP client. Benchmark runs build isolated in-process servers and do not use this service.
     <<: *app
     command: ["python", "-m", "tokenos.envs.commerce.server"]
     environment:
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8100"
+      MCP_CATALOG_SIZE: ${MCP_CATALOG_SIZE:-25}
     ports: ["8100:8100"]
     depends_on: []
 

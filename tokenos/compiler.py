@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from tokenos.models import Allocation, LLMRequest, Message, ToolSpec
 from tokenos.tokens import count_json, count_text
+from tokenos.tools.registry import tool_wire_format
 
 SYSTEM_PROMPT = (
     "You are an operations agent for an online store. Use the provided tools to complete the "
@@ -23,10 +24,20 @@ SYSTEM_PROMPT = (
 )
 
 
-def message_tokens(m: Message) -> int:
+def message_tokens(m: Message, model: str | None = None) -> int:
     if m.kind == "tool_call" and m.tool_call:
-        return count_json({"name": m.tool_call.name, "arguments": m.tool_call.arguments}) + 4
-    return count_text(m.content) + 4
+        return count_json({"name": m.tool_call.name, "arguments": m.tool_call.arguments}, model) + 4
+    return count_text(m.content, model) + 4
+
+
+def stable_prefix_hash(tools: list[ToolSpec]) -> str:
+    """Identifies the cacheable prefix (system prompt + exact tool block) across runs."""
+    blob = SYSTEM_PROMPT + json.dumps([tool_wire_format(t) for t in tools], separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+def first_prompt_tokens(task: str, tools: list[ToolSpec], model: str | None) -> int:
+    return count_text(SYSTEM_PROMPT, model) + sum(t.schema_tokens for t in tools) + count_text(task, model) + 4
 
 
 @dataclass
@@ -47,7 +58,7 @@ class PromptCompiler:
         tools: list[ToolSpec],
         trajectory: list[Message],
         allocation: Allocation,
-        cache_key: str,
+        cache_key: str | None,
     ) -> CompiledPrompt:
         budgets = allocation.component_budgets
         externalized: list[str] = []
@@ -55,24 +66,23 @@ class PromptCompiler:
         # Fit the trajectory: externalize the oldest tool results first. Raw content
         # stays in the artifact store; only the in-context copy becomes a stub.
         traj = [m.model_copy() for m in trajectory]
-        traj_tokens = sum(message_tokens(m) for m in traj)
+        traj_tokens = sum(message_tokens(m, model) for m in traj)
         for m in traj:
             if traj_tokens <= budgets["trajectory"]:
                 break
             if m.kind == "tool_result" and m.evidence_ref and not m.content.startswith('{"_externalized"'):
-                before = message_tokens(m)
+                before = message_tokens(m, model)
                 m.content = json.dumps({"_externalized": m.evidence_ref})
-                traj_tokens -= before - message_tokens(m)
+                traj_tokens -= before - message_tokens(m, model)
                 externalized.append(m.evidence_ref)
 
         breakdown = {
-            "system": count_text(SYSTEM_PROMPT),
+            "system": count_text(SYSTEM_PROMPT, model),
             "tool_schema": sum(t.schema_tokens for t in tools),
-            "task": count_text(task) + 4,
+            "task": count_text(task, model) + 4,
             "trajectory": traj_tokens,
         }
         messages = [Message(kind="user", content=task), *traj]
-        prefix = SYSTEM_PROMPT + "|" + "|".join(t.name for t in tools)
         return CompiledPrompt(
             request=LLMRequest(
                 model=model,
@@ -85,6 +95,6 @@ class PromptCompiler:
             ),
             breakdown=breakdown,
             planned_input_tokens=sum(breakdown.values()),
-            prefix_hash=hashlib.sha256(prefix.encode()).hexdigest()[:16],
+            prefix_hash=stable_prefix_hash(tools),
             externalized=externalized,
         )

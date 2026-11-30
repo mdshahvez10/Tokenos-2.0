@@ -1,8 +1,10 @@
 """Agent run loop. Orchestrator-free: plain asyncio over the manager interfaces.
 
-baseline : every tool, raw tool results, fixed medium effort, no per-call cap.
-tokenos  : V0 controller -> policy template -> top-k tools under a schema budget,
-           compacted tool results with evidence refs, per-call cap and per-task budget.
+baseline     : every tool (raw MCP schemas), raw tool results, fixed medium effort, no per-call cap.
+tokenos_lean : v0.1 behaviour plus v0.2 retrieval: hybrid ranking, near-duplicate suppression,
+               dependency bundling, cleaned schemas, compacted results, per-call cap and task budget.
+tokenos      : tokenos_lean plus the cache planner, which may fill the stable prefix past the
+               provider's caching threshold when that is cheaper (see tokenos/cache.py).
 """
 
 from __future__ import annotations
@@ -12,22 +14,27 @@ import time
 import uuid
 
 from tokenos import BENCHMARK_VERSION, CONTROLLER_VERSION
+from tokenos.cache import DEFAULT_CALLS, plan_cache
 from tokenos.compaction import compact_result
-from tokenos.compiler import PromptCompiler
+from tokenos.compiler import PromptCompiler, first_prompt_tokens, stable_prefix_hash
 from tokenos.config import get_settings, git_commit
 from tokenos.controller import REASONING_RESERVE, BaselineController, HeuristicController
-from tokenos.envs.commerce.server import build_server
-from tokenos.envs.commerce.state import CommerceState
-from tokenos.envs.commerce.tasks import TASKS
+from tokenos.envs.catalog import CORE_SERVERS, build_servers
+from tokenos.envs.sandbox import SandboxState
+from tokenos.envs.tasks import TASKS
 from tokenos.ledger import Ledger
 from tokenos.llm.base import LLMAdapter, get_llm
-from tokenos.mcp_adapter import SDKv2Adapter
-from tokenos.models import Allocation, LLMResponse, Message, RunRequest, RunResult
+from tokenos.mcp_adapter import MultiServerAdapter
+from tokenos.models import Allocation, BudgetConfig, LLMResponse, Message, RunRequest, RunResult
 from tokenos.pricing import billed_cost
 from tokenos.storage.db import Store
 from tokenos.telemetry import get_tracer
+from tokenos.tools.embeddings import get_embedder
+from tokenos.tools.registry import ToolRegistry
+from tokenos.tools.render import render
 
 _LOWER = {"high": "medium", "medium": "low", "low": "low"}
+_REAL_TOOLS = {name for meta in CORE_SERVERS.values() for name, _, _ in meta}
 
 
 class _Recorder:
@@ -53,8 +60,22 @@ class _Recorder:
             self.store.update_run(self.run_id, **fields)
 
 
+def cache_key_for(strategy: str, run_id: str, prefix_hash: str) -> str | None:
+    if strategy == "run":
+        return run_id
+    if strategy == "prefix":
+        return f"tokenos-{prefix_hash}"
+    return None
+
+
 async def _call_with_guard(
-    llm: LLMAdapter, compiled, alloc: Allocation, rec: _Recorder, ledger: Ledger, model: str, step: int
+    llm: LLMAdapter,
+    compiled,
+    alloc: Allocation,
+    rec: _Recorder,
+    ledger: Ledger,  # noqa: ANN001
+    model: str,
+    step: int,
 ) -> LLMResponse | None:
     """Call the LLM; on truncation retry once at lower effort with a larger cap (design decision 2)."""
     tracer = get_tracer()
@@ -113,9 +134,19 @@ async def execute_run(
     settings = get_settings()
     model = req.model or settings.default_model
     task = TASKS[req.task_id]
+    config = {
+        "catalog_size": req.catalog_size,
+        "cache_key_strategy": settings.cache_key_strategy,
+        "embedder": settings.embedder,
+    }
     if store and run_id is None:
         run_id = store.create_run(
-            task_id=task.task_id, mode=req.mode, model=model, budget=req.budget.model_dump(), eval_label=eval_label
+            task_id=task.task_id,
+            mode=req.mode,
+            model=model,
+            budget=req.budget.model_dump(),
+            eval_label=eval_label,
+            config=config,
         )
     run_id = run_id or str(uuid.uuid4())
     rec = _Recorder(store, run_id)
@@ -127,45 +158,94 @@ async def execute_run(
         controller_version=CONTROLLER_VERSION,
         benchmark_version=BENCHMARK_VERSION,
         git_commit=git_commit(),
+        config=config,
+        catalog_size=req.catalog_size,
     )
 
-    result = RunResult(run_id=run_id, task_id=task.task_id, mode=req.mode, model=model, status="failed", success=False)
-    state = CommerceState()
+    result = RunResult(
+        run_id=run_id,
+        task_id=task.task_id,
+        mode=req.mode,
+        model=model,
+        status="failed",
+        success=False,
+        catalog_size=req.catalog_size,
+        cache_key_strategy=settings.cache_key_strategy,
+    )
+    state = SandboxState()
     initial = state.snapshot()
-    ledger = Ledger(req.budget)
+    # The baseline is the unconstrained reference: TokenOS's budgets do not apply to it.
+    ledger = Ledger(BudgetConfig(per_call_cap=10**9, per_task_budget=10**9) if req.mode == "baseline" else req.budget)
     compiler = PromptCompiler()
 
     with tracer.start_as_current_span("tokenos.run") as run_span:
         run_span.set_attribute("tokenos.run_id", run_id)
         run_span.set_attribute("tokenos.mode", req.mode)
         try:
-            async with SDKv2Adapter(build_server(state)) as mcp:
-                from tokenos.tools.registry import ToolRegistry
-
-                registry = ToolRegistry(await mcp.list_tools())
+            async with MultiServerAdapter(build_servers(state, req.catalog_size)) as mcp:
+                registry = ToolRegistry(await mcp.list_tools(), model=model, embedder=get_embedder(), store=store)
                 controller = BaselineController() if req.mode == "baseline" else HeuristicController()
                 with tracer.start_as_current_span("controller.allocate"):
                     alloc = controller.allocate(task.prompt, req.budget)
+
                 if req.mode == "baseline":
-                    tools = list(registry.tools)
+                    tools = list(registry.tools)  # raw MCP schemas, as a naive agent sends them
+                    result.cache_strategy = "full"
                 else:
-                    tools = registry.select(task.prompt, alloc.component_budgets["tool_schema"], alloc.tool_top_k)
+                    sel = registry.select(task.prompt, alloc.component_budgets["tool_schema"], alloc.tool_top_k)
+                    tools = list(sel.tools)
+                    rec.event(
+                        0,
+                        "tool_selection",
+                        {
+                            "catalogue": len(registry.tools),
+                            "exposed": [t.name for t in tools],
+                            "bundled": sel.bundled,
+                            "suppressed": sel.suppressed,
+                            "compacted": sel.compacted,
+                            "schema_tokens": sum(t.schema_tokens for t in tools),
+                        },
+                    )
+                    result.cache_strategy = "lean"
+                    if req.mode == "tokenos":
+                        have = sel.names
+                        candidates = [
+                            render(t, "full").model_copy(update={"schema_tokens": registry.schema_tokens(t, "full")})
+                            for t in sel.ranked
+                            if t.name not in have
+                        ]
+                        expected = (store.mean_calls(alloc.policy, model) if store else None) or DEFAULT_CALLS.get(
+                            alloc.policy, 4
+                        )
+                        cplan = plan_cache(
+                            first_prompt=first_prompt_tokens(task.prompt, tools, model),
+                            candidates=candidates,
+                            expected_calls=round(expected),
+                            model=model,
+                            per_call_cap=alloc.per_call_cap,
+                        )
+                        tools += cplan.fill_tools
+                        result.cache_strategy = cplan.strategy
+                        rec.event(0, "cache_plan", cplan.as_event())
+
                 exposed = {t.name for t in tools}
                 result.policy, result.tools_exposed = alloc.policy, len(tools)
                 result.tool_recall = len(exposed & set(task.gold_tools)) / len(task.gold_tools)
                 side_effects = {t.name: t.side_effect for t in registry.tools}
-                rec.event(0, "allocation", alloc.model_dump())
+                prefix_hash = stable_prefix_hash(tools)
+                cache_key = cache_key_for(settings.cache_key_strategy, run_id, prefix_hash)
                 rec.event(
                     0,
-                    "tool_selection",
+                    "allocation",
                     {
-                        "catalogue": len(registry.tools),
-                        "exposed": sorted(exposed),
-                        "schema_tokens": sum(t.schema_tokens for t in tools),
-                        "recall": result.tool_recall,
+                        **alloc.model_dump(),
+                        "cache_strategy": result.cache_strategy,
+                        "cache_key_strategy": settings.cache_key_strategy,
+                        "prefix_hash": prefix_hash,
+                        "tool_recall": result.tool_recall,
                     },
                 )
-                rec.update(policy=alloc.policy)
+                rec.update(policy=alloc.policy, prefix_hash=prefix_hash, cache_strategy=result.cache_strategy)
 
                 trajectory: list[Message] = []
                 final_text, status = "", "failed"
@@ -176,11 +256,11 @@ async def execute_run(
                         tools=tools,
                         trajectory=trajectory,
                         allocation=alloc,
-                        cache_key=run_id,
+                        cache_key=cache_key,
                     )
                     if compiled.externalized:
                         rec.event(step, "externalized", {"evidence_refs": compiled.externalized})
-                    if req.mode == "tokenos" and compiled.planned_input_tokens > alloc.per_call_cap:
+                    if req.mode != "baseline" and compiled.planned_input_tokens > alloc.per_call_cap:
                         rec.event(step, "per_call_cap_exceeded", {"planned": compiled.planned_input_tokens})
                     if not ledger.can_afford(compiled.planned_input_tokens, alloc.max_output_tokens):
                         status = "budget_exhausted"
@@ -206,6 +286,8 @@ async def execute_run(
                                 payload = {"error": f"tool {call.name} is not available"}
                             else:
                                 payload = await mcp.call_tool(call.name, call.arguments)
+                        if call.name not in _REAL_TOOLS:
+                            result.distractor_calls += 1
                         ref = f"{run_id[:8]}-s{step}-{i}"
                         rec.artifact(ref, step, call.name, call.arguments, payload)
                         rec.event(
@@ -214,6 +296,7 @@ async def execute_run(
                             {
                                 "tool": call.name,
                                 "side_effect": side_effects.get(call.name),
+                                "distractor": call.name not in _REAL_TOOLS,
                                 "error": payload.get("error"),
                             },
                         )
@@ -251,5 +334,8 @@ async def execute_run(
         billed_cost_usd=result.billed_cost_usd,
         latency_ms=result.latency_ms,
         error=result.error,
+        tools_exposed=result.tools_exposed,
+        distractor_calls=result.distractor_calls,
+        eval_reason=result.eval_reason,
     )
     return result

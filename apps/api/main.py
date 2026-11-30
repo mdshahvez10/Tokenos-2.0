@@ -8,7 +8,7 @@ from sqlalchemy import text
 from tokenos import CONTROLLER_VERSION, __version__
 from tokenos.agent.runner import execute_run
 from tokenos.config import get_settings
-from tokenos.envs.commerce.tasks import TASKS
+from tokenos.envs.tasks import TASKS
 from tokenos.models import RunRequest
 from tokenos.storage.db import Store
 
@@ -52,7 +52,17 @@ async def create_run(req: RunRequest, background: BackgroundTasks) -> dict:
         raise HTTPException(status_code=404, detail=f"unknown task_id {req.task_id}")
     s = store()
     model = req.model or get_settings().default_model
-    run_id = s.create_run(task_id=req.task_id, mode=req.mode, model=model, budget=req.budget.model_dump())
+    run_id = s.create_run(
+        task_id=req.task_id,
+        mode=req.mode,
+        model=model,
+        budget=req.budget.model_dump(),
+        config={
+            "catalog_size": req.catalog_size,
+            "cache_key_strategy": get_settings().cache_key_strategy,
+            "embedder": get_settings().embedder,
+        },
+    )
     if get_settings().redis_url:
         from tokenos.queue import enqueue
 

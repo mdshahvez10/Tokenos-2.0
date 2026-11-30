@@ -1,0 +1,7 @@
+# Neutral accent: chart colours identify the modes, so widgets should not add a competing red.
+[theme]
+primaryColor = "#5c5c5c"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false

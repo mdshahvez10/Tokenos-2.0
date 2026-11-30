@@ -64,3 +64,36 @@ class SDKv2Adapter:
         if result.is_error:
             payload.setdefault("error", text or "tool error")
         return payload
+
+
+class MultiServerAdapter:
+    """Several MCP servers behind one interface; calls are routed by tool name."""
+
+    def __init__(self, targets: dict[str, Any]) -> None:
+        self._adapters = {name: SDKv2Adapter(t, server_name=name) for name, t in targets.items()}
+        self._route: dict[str, str] = {}
+
+    async def __aenter__(self) -> MultiServerAdapter:
+        for a in self._adapters.values():
+            await a.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        for a in reversed(list(self._adapters.values())):
+            await a.__aexit__(*exc)
+
+    async def list_tools(self) -> list[ToolSpec]:
+        specs: list[ToolSpec] = []
+        for name, a in self._adapters.items():
+            for t in await a.list_tools():
+                if t.name in self._route:
+                    raise ValueError(f"tool {t.name} is exposed by two servers")
+                self._route[t.name] = name
+                specs.append(t)
+        return specs
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        server = self._route.get(name)
+        if server is None:
+            return {"error": f"unknown tool {name}"}
+        return await self._adapters[server].call_tool(name, arguments)

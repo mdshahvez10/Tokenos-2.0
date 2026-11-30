@@ -37,10 +37,16 @@ REASONING_RESERVE: dict[str, int] = {"low": 512, "medium": 2048, "high": 8192}
 ANSWER_RESERVE = 512
 
 _ACTION_VERBS = re.compile(
-    r"\b(refund|cancel|update|change|reserve|release|order|place|apply|add|create|ship|check|find)\b",
+    r"\b(refund|cancel|update|change|reserve|release|order|place|apply|add|create|ship|check|find|schedule|book|"
+    r"open|log|assign|close|resolve|move|reschedule)\b",
     re.I,
 )
-_TOOLISH = re.compile(r"\b(customer|order|product|inventory|stock|coupon|shipment|address)\b", re.I)
+_TOOLISH = re.compile(
+    r"\b(customer|order|product|inventory|stock|coupon|shipment|address|ticket|callback|call|meeting|event|"
+    r"calendar|appointment|account)\b",
+    re.I,
+)
+_PERSON = re.compile(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b")
 
 
 @dataclass(frozen=True)
@@ -52,7 +58,11 @@ class TaskFeatures:
 
 def extract_features(task: str) -> TaskFeatures:
     verbs = len(_ACTION_VERBS.findall(task))
-    entities = len(re.findall(r"\b[A-Z]{1,3}-?\d{2,}\b", task)) + len(re.findall(r"\S+@\S+", task))
+    entities = (
+        len(re.findall(r"\b[A-Z]{1,3}-?\d{2,}\b", task))
+        + len(re.findall(r"\S+@\S+", task))
+        + len(_PERSON.findall(task))
+    )
     needs_tools = bool(_TOOLISH.search(task)) or verbs > 0 or entities > 0
     return TaskFeatures(action_verbs=verbs, needs_tools=needs_tools, entities=entities)
 

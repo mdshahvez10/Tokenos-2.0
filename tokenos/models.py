@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 Effort = Literal["low", "medium", "high"]
-Mode = Literal["baseline", "tokenos"]
+Mode = Literal["baseline", "tokenos", "tokenos_lean"]
 
 
 class Component(StrEnum):
@@ -27,6 +27,7 @@ class ToolSpec(BaseModel):
     side_effect: Literal["none", "read", "write", "destructive"] = "read"
     server: str = "commerce"
     schema_tokens: int = 0  # measured by the registry, never hand-entered
+    render: Literal["raw", "full", "compact"] = "raw"
 
 
 class ToolCall(BaseModel):
@@ -104,6 +105,7 @@ class RunRequest(BaseModel):
     mode: Mode = "tokenos"
     model: str | None = None
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    catalog_size: int = Field(default=25, ge=25, le=278)  # 25 real tools; more adds distractors
 
 
 class RunResult(BaseModel):
@@ -121,6 +123,11 @@ class RunResult(BaseModel):
     latency_ms: float = 0.0
     error: str | None = None
     policy: str = ""
+    catalog_size: int = 25
+    cache_strategy: str = ""  # lean | fill (TokenOS), full (baseline)
+    cache_key_strategy: str = ""
     tools_exposed: int = 0
+    distractor_calls: int = 0
+    repeat: int = 0  # set by the eval CLI for paired comparisons
     tool_recall: float | None = None
     eval_reason: str = ""

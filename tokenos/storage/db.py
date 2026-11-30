@@ -1,7 +1,11 @@
 """Persistence for runs, per-call usage telemetry, decision events and raw artifacts.
 
 Postgres in deployment, SQLite for zero-setup local work. Same schema on both.
-TODO(v0.2): pgvector columns for tool and chunk embeddings; Alembic migrations.
+
+Schema changes are additive and applied automatically at startup (`_migrate`): a
+column that exists in the model but not in the database is added, so a v0.1
+database keeps its data. Tool embeddings are cached as JSON; a pgvector column
+arrives with the v0.3 document corpus, where index-backed search matters.
 """
 
 from __future__ import annotations
@@ -24,11 +28,14 @@ from sqlalchemy import (
     Table,
     Text,
     create_engine,
+    func,
     insert,
+    inspect,
     select,
     update,
 )
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 
 from tokenos.config import get_settings
 
@@ -62,6 +69,13 @@ runs = Table(
     Column("prefix_hash", String(16)),
     Column("budget", JSON),
     Column("eval_label", String(64), index=True),
+    # v0.2
+    Column("catalog_size", Integer),
+    Column("cache_strategy", String(16)),
+    Column("tools_exposed", Integer),
+    Column("distractor_calls", Integer),
+    Column("eval_reason", Text),
+    Column("config", JSON),
 )
 
 usage_events = Table(
@@ -110,6 +124,32 @@ artifacts = Table(
 )
 
 
+embeddings = Table(
+    "embeddings",
+    metadata,
+    Column("embedder", String(64), primary_key=True),
+    Column("text_key", String(32), primary_key=True),
+    Column("vector", JSON, nullable=False),
+)
+
+
+def _migrate(engine: Engine) -> list[str]:
+    """Add columns that the model has and the database lacks. Returns what was added."""
+    added = []
+    insp = inspect(engine)
+    for table in metadata.sorted_tables:
+        if not insp.has_table(table.name):
+            continue
+        existing = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name not in existing:
+                ddl = col.type.compile(dialect=engine.dialect)
+                with engine.begin() as c:
+                    c.exec_driver_sql(f'ALTER TABLE {table.name} ADD COLUMN "{col.name}" {ddl}')
+                added.append(f"{table.name}.{col.name}")
+    return added
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -121,6 +161,7 @@ def get_engine(url: str | None = None) -> Engine:
         url = url.replace("postgresql://", "postgresql+psycopg://", 1)
     engine = create_engine(url, pool_pre_ping=True, future=True)
     metadata.create_all(engine)
+    _migrate(engine)
     return engine
 
 
@@ -137,6 +178,7 @@ class Store:
         budget: dict,
         eval_label: str | None = None,
         run_id: str | None = None,
+        config: dict | None = None,
     ) -> str:
         run_id = run_id or str(uuid.uuid4())
         with self.engine.begin() as c:
@@ -150,9 +192,47 @@ class Store:
                     status="queued",
                     budget=budget,
                     eval_label=eval_label,
+                    config=config,
+                    catalog_size=(config or {}).get("catalog_size"),
                 )
             )
         return run_id
+
+    def mean_calls(self, policy: str, model: str, min_samples: int = 5, window: int = 200) -> float | None:
+        """Mean LLM calls of recent completed runs with this policy and model (feeds the cache planner)."""
+        with self.engine.connect() as c:
+            recent = (
+                select(runs.c.llm_calls)
+                .where(runs.c.policy == policy, runs.c.model == model, runs.c.status == "completed")
+                .order_by(runs.c.created_at.desc())
+                .limit(window)
+                .subquery()
+            )
+            n, mean = c.execute(select(func.count(), func.avg(recent.c.llm_calls))).one()
+        return float(mean) if n >= min_samples and mean is not None else None
+
+    def get_embeddings(self, embedder: str, keys: list[str]) -> dict[str, list[float]]:
+        if not keys:
+            return {}
+        with self.engine.connect() as c:
+            rows = c.execute(
+                select(embeddings.c.text_key, embeddings.c.vector).where(
+                    embeddings.c.embedder == embedder, embeddings.c.text_key.in_(keys)
+                )
+            )
+            return {k: v for k, v in rows}
+
+    def put_embeddings(self, embedder: str, vectors: dict[str, list[float]]) -> None:
+        if not vectors:
+            return
+        existing = self.get_embeddings(embedder, list(vectors))
+        new = [{"embedder": embedder, "text_key": k, "vector": v} for k, v in vectors.items() if k not in existing]
+        if new:
+            try:
+                with self.engine.begin() as c:
+                    c.execute(insert(embeddings), new)
+            except IntegrityError:  # another worker cached the same vectors first
+                pass
 
     def update_run(self, run_id: str, **fields: Any) -> None:
         with self.engine.begin() as c:

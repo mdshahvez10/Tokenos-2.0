@@ -23,6 +23,16 @@ class Settings(BaseSettings):
     openai_base_url: str = "https://api.openai.com/v1"
     llm_timeout_s: float = 120.0
 
+    # Retrieval: "hashing" (offline, deterministic) or "openai" (text-embedding-3-small).
+    embedder: str = "hashing"
+    embedding_model: str = "text-embedding-3-small"
+
+    # Prompt-cache routing key sent to the provider:
+    #   "prefix" - hash of the stable prefix (system + tools), shared by runs with the same prefix
+    #   "run"    - the run id (v0.1 behaviour: no reuse across runs)
+    #   "none"   - no key
+    cache_key_strategy: str = "prefix"
+
     # Safety rails.
     max_steps: int = 12
     max_cost_usd_per_run: float = 0.50

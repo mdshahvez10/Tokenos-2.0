@@ -47,8 +47,8 @@ jobs:
         env:
           TOKENOS_REDIS_URL: redis://localhost:6379/0
         run: python scripts/queue_smoke.py
-      - name: Smoke benchmark (state-checked, mock LLM)
-        run: python -m tokenos.eval.cli --n 14 --model mock --label ci-smoke --assert-smoke
+      - name: Smoke benchmark (state-checked, mock LLM, TokenOS must match success and cost less)
+        run: python -m tokenos.eval.cli --catalog-sizes 25,100 --modes baseline,tokenos --model mock --label ci-smoke --assert-smoke
       - uses: actions/upload-artifact@v4
         with:
           name: smoke-results
@@ -57,6 +57,8 @@ jobs:
   docker:
     needs: test
     runs-on: ubuntu-latest
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: false
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
