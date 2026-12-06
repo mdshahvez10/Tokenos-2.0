@@ -5,7 +5,7 @@ Postgres in deployment, SQLite for zero-setup local work. Same schema on both.
 Schema changes are additive and applied automatically at startup (`_migrate`): a
 column that exists in the model but not in the database is added, so a v0.1
 database keeps its data. Tool embeddings are cached as JSON; a pgvector column
-arrives with the v0.3 document corpus, where index-backed search matters.
+is future work, for a document corpus where index-backed search matters.
 """
 
 from __future__ import annotations
@@ -284,16 +284,37 @@ class Store:
                 counts[name] = counts.get(name, 0) + 1
         return counts
 
-    def recent_usage(self, model: str, limit: int = 400) -> list[dict]:
-        """The most recent LLM calls for one model, newest first (feeds tokenos.calibration)."""
-        with self.engine.connect() as c:
-            rows = c.execute(
-                select(usage_events)
-                .where(usage_events.c.model == model)
-                .order_by(usage_events.c.id.desc())
-                .limit(limit)
+    def recent_usage(self, model: str, limit: int = 400, controller_version: str | None = None) -> list[dict]:
+        """The most recent LLM calls for one model, newest first (feeds tokenos.calibration).
+
+        With `controller_version`, only calls from runs made by that controller are returned, so a
+        fit never mixes token estimates made with different static factors.
+        """
+        q = select(usage_events).where(usage_events.c.model == model)
+        if controller_version is not None:
+            q = q.join(runs, runs.c.run_id == usage_events.c.run_id).where(
+                runs.c.controller_version == controller_version
             )
+        with self.engine.connect() as c:
+            rows = c.execute(q.order_by(usage_events.c.id.desc()).limit(limit))
             return [dict(r) for r in rows.mappings()]
+
+    def calls_for_label(self, eval_label: str) -> list[dict]:
+        """Every LLM call of one evaluation, with its run's task, mode and catalogue size (dashboard)."""
+        q = (
+            select(
+                usage_events,
+                runs.c.task_id,
+                runs.c.mode,
+                runs.c.catalog_size,
+                runs.c.cache_strategy,
+            )
+            .join(runs, runs.c.run_id == usage_events.c.run_id)
+            .where(runs.c.eval_label == eval_label)
+            .order_by(usage_events.c.id)
+        )
+        with self.engine.connect() as c:
+            return [dict(r) for r in c.execute(q).mappings()]
 
     def get_usage(self, run_id: str) -> list[dict]:
         with self.engine.connect() as c:

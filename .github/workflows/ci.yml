@@ -49,6 +49,12 @@ jobs:
         run: python scripts/queue_smoke.py
       - name: Smoke benchmark (state-checked, mock LLM, TokenOS must match success and cost less)
         run: python -m tokenos.eval.cli --catalog-sizes 25,100 --modes baseline,tokenos --model mock --label ci-smoke --assert-smoke
+      - name: Results table on the run page
+        run: |
+          echo "## Smoke benchmark (mock model)" >> "$GITHUB_STEP_SUMMARY"
+          python -m tokenos.eval.report results/ci-smoke --markdown | tail -n +3 >> "$GITHUB_STEP_SUMMARY"
+      - name: Demo command
+        run: python -m tokenos.demo --task cancel-follow-C101 --catalog-size 250
       - uses: actions/upload-artifact@v4
         with:
           name: smoke-results

@@ -20,9 +20,13 @@ from tokenos.eval.charts import (
     LIGHT,
     MODE_LABEL,
     MODE_ORDER,
+    calls_frame,
+    error_summary,
+    estimate_error,
     fig_cache,
     fig_cost_breakdown,
     fig_cost_vs_size,
+    fig_estimate_accuracy,
     fig_intent_heatmap,
     fig_run_steps,
     fig_tokens_vs_size,
@@ -36,7 +40,8 @@ from tokenos.eval.charts import (
 from tokenos.storage.db import Store
 
 RESULTS_DIR = Path(os.getenv("TOKENOS_RESULTS_DIR", "results"))
-FINISHED = ("completed", "failed", "budget_exhausted")
+# Runs that ended with an error count as failures, in both sources alike; a banner names the error.
+FINISHED = ("completed", "failed", "budget_exhausted", "error")
 
 st.set_page_config(page_title="TokenOS results", layout="wide")
 theme = DARK if getattr(st.context.theme, "type", None) == "dark" else LIGHT
@@ -49,7 +54,8 @@ def show(fig) -> None:  # noqa: ANN001
 @st.cache_data(ttl=30, show_spinner=False)
 def db_runs() -> pd.DataFrame:
     rows = [r for r in Store().list_runs(limit=100_000) if r["status"] in FINISHED]
-    return pd.DataFrame(rows)
+    # JSON columns hold dicts, which st.cache_data cannot hash; the charts do not use them.
+    return pd.DataFrame(rows).drop(columns=["budget", "config"], errors="ignore")
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -65,6 +71,22 @@ def csv_runs() -> pd.DataFrame:
 @st.cache_data(ttl=30, show_spinner=False)
 def summary_for(df: pd.DataFrame) -> pd.DataFrame:
     return summarize(df)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def eval_calls(source: str, label: str) -> pd.DataFrame:
+    """Per-call usage of one evaluation: results/<label>/calls.csv, or the database."""
+    if source == "Database":
+        df = pd.DataFrame(Store().calls_for_label(label))
+    else:
+        path = RESULTS_DIR / label / "calls.csv"
+        df = pd.read_csv(path) if path.exists() else pd.DataFrame()
+    return calls_frame(df) if not df.empty else df
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def run_events(run_id: str) -> pd.DataFrame:
+    return pd.DataFrame(Store().get_events(run_id))
 
 
 st.title("TokenOS results")
@@ -106,13 +128,21 @@ st.subheader(
     f"At {headline} tools · {df['model'].iloc[0]} · {df['task_id'].nunique()} tasks · "
     f"{int(df['repeat'].max()) + 1} repeat(s)"
 )
+n_err, err_msg = error_summary(df)
+if n_err:
+    st.warning(
+        f"{n_err} of {len(df)} runs ended with an error and count as failures. Most common: {err_msg}",
+        icon=":material/error:",
+    )
 head = summary[summary["catalog_size"] == headline].set_index("mode")
 tiles = st.columns(len(head))
 for col, mode in zip(tiles, [m for m in MODE_ORDER if m in head.index], strict=False):
     r = head.loc[mode]
     with col:
-        if pd.isna(r.get("vs_baseline")):
+        if mode == "baseline":
             delta, help_text = "0% · the reference", "USD per 1,000 successful tasks"
+        elif pd.isna(r.get("vs_baseline")):
+            delta, help_text = None, "No paired baseline runs with a cost to compare against"
         else:
             delta = f"{r['vs_baseline']:+.0%} vs baseline"
             help_text = (
@@ -123,8 +153,8 @@ for col, mode in zip(tiles, [m for m in MODE_ORDER if m in head.index], strict=F
             MODE_LABEL[mode],
             f"${r['cost_per_1k']:.2f}",
             delta,
-            delta_color="off" if delta.startswith("0%") else "inverse",
-            delta_arrow="off" if delta.startswith("0%") else "auto",
+            delta_color="off" if not delta or delta.startswith("0%") else "inverse",
+            delta_arrow="off" if not delta or delta.startswith("0%") else "auto",
             border=True,
             help=help_text,
         )
@@ -133,9 +163,15 @@ for col, mode in zip(tiles, [m for m in MODE_ORDER if m in head.index], strict=F
         )
 
 # ---------------------------------------------------------------- tabs
-tab_overview, tab_cost, tab_tasks, tab_cache, tab_runs = st.tabs(
-    ["Overview", "Cost breakdown", "By task type", "Cache and tools", "Run explorer"]
+tab_overview, tab_cost, tab_tasks, tab_cache, tab_est, tab_runs = st.tabs(
+    ["Overview", "Cost breakdown", "By task type", "Cache and tools", "Token estimates", "Run explorer"]
 )
+calls = eval_calls(source, label)
+if not calls.empty and "mode" in calls:
+    if "catalog_size" in calls:  # v0.1 rows: their "tokenos" mode is the lean mode, as in normalize()
+        calls.loc[calls["catalog_size"].isna() & (calls["mode"] == "tokenos"), "mode"] = "tokenos_lean"
+        calls = calls[calls["catalog_size"].fillna(16).astype(int).isin(sizes)]
+    calls = calls[calls["mode"].isin(modes)]
 
 with tab_overview:
     left, right = st.columns(2)
@@ -211,18 +247,21 @@ with tab_tasks:
     else:
         which = st.radio("Compare with the baseline", others, horizontal=True, format_func=lambda m: MODE_LABEL[m])
         changes = intent_change(df, which)
-        show(fig_intent_heatmap(changes, theme, which))
-        with st.expander("Data table"):
-            st.dataframe(
-                changes,
-                hide_index=True,
-                column_config={
-                    "catalog_size": "Tools",
-                    "intent": "Task type",
-                    "change": st.column_config.NumberColumn("Cost vs baseline", format="percent"),
-                    "success": st.column_config.NumberColumn("Success", format="percent"),
-                },
-            )
+        if changes.empty:  # st.stop() here would also blank the later tabs
+            st.info("No paired runs with a baseline cost to compare (did the baseline runs fail with an error?).")
+        else:
+            show(fig_intent_heatmap(changes, theme, which))
+            with st.expander("Data table"):
+                st.dataframe(
+                    changes,
+                    hide_index=True,
+                    column_config={
+                        "catalog_size": "Tools",
+                        "intent": "Task type",
+                        "change": st.column_config.NumberColumn("Cost vs baseline", format="percent"),
+                        "success": st.column_config.NumberColumn("Success", format="percent"),
+                    },
+                )
 
 with tab_cache:
     left, right = st.columns(2)
@@ -246,8 +285,32 @@ with tab_cache:
             },
         )
 
+with tab_est:
+    st.caption(
+        "The cache planner decides in tokens, so its estimates must match the provider's count. "
+        "On the first Luna check they did not (planned ~1,120, counted ~905), and caching never started."
+    )
+    if calls.empty:
+        st.info(
+            "No per-call data for this evaluation. Evaluations run with the database write calls.csv; "
+            "or switch the source to Database."
+        )
+    else:
+        show(fig_estimate_accuracy(calls, theme))
+        st.dataframe(
+            estimate_error(calls).assign(mode=lambda d: d["mode"].map(MODE_LABEL)),
+            hide_index=True,
+            column_config={
+                "mode": "Mode",
+                "calls": "LLM calls",
+                "median_abs_error": st.column_config.NumberColumn("Median error (tokens)", format="%.0f"),
+                "p90_abs_error": st.column_config.NumberColumn("90th pct error (tokens)", format="%.0f"),
+                "median_rel_error": st.column_config.NumberColumn("Median error", format="percent"),
+            },
+        )
+
 with tab_runs:
-    st.caption("Click a run to see its calls. Per-call detail needs the Database source.")
+    st.caption("Click a run to see what TokenOS decided and what each LLM call cost.")
     view = df[
         [
             "task_id",
@@ -275,13 +338,45 @@ with tab_runs:
     rows = picked.selection.rows if picked and picked.selection else []
     if rows:
         run_id = view.iloc[rows[0]]["run_id"]
-        usage = pd.DataFrame(Store().get_usage(run_id)) if source == "Database" else pd.DataFrame()
-        if usage.empty:
-            st.info("No per-call usage for this run here. Switch the source to Database (runs from this machine).")
+        events = run_events(run_id) if source == "Database" else pd.DataFrame()
+        if not events.empty:
+            by_type = {e["type"]: e["payload"] or {} for _, e in events.iterrows() if e["step"] == 0}
+            alloc, sel, plan = by_type.get("allocation", {}), by_type.get("tool_selection"), by_type.get("cache_plan")
+            d1, d2, d3, d4 = st.columns(4)
+            d1.metric("Policy", alloc.get("policy", "–"), border=True)
+            d2.metric("Reasoning effort", alloc.get("effort", "–"), border=True)
+            d3.metric("Cache layout", (plan or {}).get("strategy", alloc.get("cache_strategy", "–")), border=True)
+            d4.metric("Gold-tool recall", f"{alloc.get('tool_recall', 0) or 0:.0%}", border=True)
+            if sel:
+                st.markdown(
+                    f"**Tools sent** ({len(sel.get('exposed', []))} of {sel.get('catalogue', '?')}): "
+                    + ", ".join(f"`{n}`" for n in sel.get("exposed", []))
+                )
+                if sel.get("bundled"):
+                    st.caption(
+                        "Bundled producers: " + "; ".join(f"{k} ← {', '.join(v)}" for k, v in sel["bundled"].items())
+                    )
+                if sel.get("suppressed"):
+                    st.caption("Near-duplicates left out: " + ", ".join(sel["suppressed"]))
+            if plan:
+                prices = {
+                    "lean": plan.get("expected_input_cost_lean_usd"),
+                    "fill": plan.get("expected_input_cost_fill_usd"),
+                    "core": plan.get("expected_input_cost_core_usd"),
+                }
+                st.caption(
+                    "Cache plan, expected input cost: "
+                    + " · ".join(f"{k} ${v * 1000:.3f}/1k" for k, v in prices.items() if v is not None)
+                    + f" · first prompt lean {plan.get('first_prompt_lean')}, fill {plan.get('first_prompt_fill')}, "
+                    f"core {plan.get('first_prompt_core')} tokens"
+                )
+        run_calls = calls[calls["run_id"] == run_id] if not calls.empty and "run_id" in calls else pd.DataFrame()
+        if run_calls.empty:
+            st.info("No per-call usage for this run (it predates calls.csv). Switch the source to Database.")
         else:
-            show(fig_run_steps(usage, theme))
+            show(fig_run_steps(run_calls.sort_values(["step", "retry"]), theme))
             st.dataframe(
-                usage[
+                run_calls[
                     [
                         "step",
                         "retry",
@@ -297,7 +392,6 @@ with tab_runs:
                 ],
                 hide_index=True,
             )
-            events = pd.DataFrame(Store().get_events(run_id))
-            if not events.empty:
-                with st.expander("Controller, cache-plan and tool events"):
-                    st.dataframe(events[["step", "type", "payload"]], hide_index=True)
+        if not events.empty:
+            with st.expander("All events (raw)"):
+                st.dataframe(events[["step", "type", "payload"]], hide_index=True)

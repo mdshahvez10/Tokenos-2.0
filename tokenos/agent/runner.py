@@ -174,7 +174,6 @@ async def execute_run(
         )
     run_id = run_id or str(uuid.uuid4())
     rec = _Recorder(store, run_id)
-    llm = llm or get_llm(model)
     tracer = get_tracer()
     t_start = time.perf_counter()
     rec.update(
@@ -206,6 +205,7 @@ async def execute_run(
         run_span.set_attribute("tokenos.run_id", run_id)
         run_span.set_attribute("tokenos.mode", req.mode)
         try:
+            llm = llm or get_llm(model)  # inside the try: a missing API key must end as a stored error
             async with MultiServerAdapter(build_servers(state, req.catalog_size)) as mcp:
                 registry = ToolRegistry(await mcp.list_tools(), model=model, embedder=get_embedder(), store=store)
                 controller = BaselineController() if req.mode == "baseline" else HeuristicController()

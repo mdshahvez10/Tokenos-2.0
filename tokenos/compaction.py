@@ -4,7 +4,7 @@ The raw result is stored as an artifact (never deleted, design decision 5). The
 active context receives a projection that keeps scalar facts up to depth 2 and
 points back to the raw artifact through an evidence reference.
 
-TODO(v0.3): task-aware field selection and keep/summarize/externalize/expire.
+TODO(future work): task-aware field selection and keep/summarize/externalize/expire.
 """
 
 from __future__ import annotations

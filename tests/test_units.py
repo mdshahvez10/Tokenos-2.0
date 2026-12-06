@@ -339,8 +339,8 @@ def test_openai_body_and_parse_roundtrip(reg25):
     assert resp.tool_calls[0].arguments == {"customer_id": "C101"} and resp.usage.cached_input_tokens == 1024
 
 
-# ---------------------------------------------------------------- calibration (v0.2.2)
-LUNA_CHECK = [  # (system+task, tool schema, history) planned with v0.2 factors, and Luna's real input tokens
+# ---------------------------------------------------------------- calibration (v1.0)
+LUNA_CHECK = [  # (system+task, tool schema, history) planned with OLD v0.2 factors, and Luna's real input tokens
     (80, 1053, 0, 909),
     (80, 1053, 63, 1014),
     (80, 1053, 239, 1303),
@@ -356,12 +356,25 @@ LUNA_CHECK = [  # (system+task, tool schema, history) planned with v0.2 factors,
 ]
 
 
-def test_calibration_fit_recovers_the_luna_check_factors():
+def _current_rows(schema=1.05, traj=0.95):
+    """Rows as the current factors would plan them, with a small true correction."""
+    return [(85, sch, tr, round(85 + schema * sch + traj * tr)) for sch in (620, 650, 700) for tr in (0, 60, 180, 250)]
+
+
+def test_calibration_fit_recovers_a_small_correction():
+    from tokenos.calibration import fit
+
+    cal = fit(_current_rows())
+    assert cal.schema == pytest.approx(1.05, abs=0.01) and cal.trajectory == pytest.approx(0.95, abs=0.01)
+    assert cal.max_abs_error < 2
+
+
+def test_calibration_rejects_rows_planned_with_old_factors():
+    # luna-check3 regression: old-factor rows fit schema ~0.6-0.8, which would shrink schemas twice.
     from tokenos.calibration import fit
 
     cal = fit(LUNA_CHECK)
-    assert cal.schema == pytest.approx(0.79, abs=0.01) and cal.trajectory == pytest.approx(1.68, abs=0.02)
-    assert cal.max_abs_error < 12
+    assert cal.schema == 1.0 and cal.trajectory == 1.0
 
 
 def test_calibration_needs_enough_rows_and_sane_values():
@@ -396,20 +409,28 @@ def test_refund_if_eligible_task_has_one_reading():
 
 
 def test_learn_reads_logged_calls(tmp_path):
+    from tokenos import CONTROLLER_VERSION
     from tokenos.calibration import clear_cache, learn
     from tokenos.storage.db import Store, get_engine
 
     store = Store(get_engine(f"sqlite:///{tmp_path}/cal.db"))
-    run_id = store.create_run(task_id="cancel-C101", mode="tokenos", model="gpt-5.6-luna", budget={})
-    for i, (txt, sch, traj, actual) in enumerate(LUNA_CHECK):
-        store.add_usage(
-            run_id,
-            step=i + 1,
-            retry=False,
-            model="gpt-5.6-luna",
-            input_tokens=actual,
-            breakdown={"system": txt, "task": 0, "tool_schema": sch, "trajectory": traj},
-        )
+
+    def log(rows, version):
+        run_id = store.create_run(task_id="cancel-C101", mode="tokenos", model="gpt-5.6-luna", budget={})
+        store.update_run(run_id, controller_version=version)
+        for i, (txt, sch, traj, actual) in enumerate(rows):
+            store.add_usage(
+                run_id,
+                step=i + 1,
+                retry=False,
+                model="gpt-5.6-luna",
+                input_tokens=actual,
+                breakdown={"system": txt, "task": 0, "tool_schema": sch, "trajectory": traj},
+            )
+
+    log(LUNA_CHECK * 3, "v0.1.0")  # many old-factor rows, newer ids than nothing yet
+    log(_current_rows(), CONTROLLER_VERSION)
+    log(LUNA_CHECK * 3, "v0.2.2-cache-aware-calibrated")  # newest rows, but another controller
     clear_cache()
     cal = learn(store, "gpt-5.6-luna")
-    assert cal.rows == 12 and cal.schema == pytest.approx(0.79, abs=0.01)
+    assert cal.rows == 12 and cal.schema == pytest.approx(1.05, abs=0.01)

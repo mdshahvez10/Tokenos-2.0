@@ -1,6 +1,6 @@
 """Token Controller V0: deterministic heuristics over fixed policy templates.
 
-V0 decides once per task. Within-run re-budgeting arrives in v0.4.
+V0 decides once per task. Re-budgeting during the run is future work (see README).
 Reasoning is an effort setting, never a token share (design decision 2).
 """
 
@@ -32,7 +32,7 @@ POLICY_TEMPLATES: dict[str, dict] = {
 }
 
 # Placeholder p90 reasoning-token reserves per effort level.
-# TODO(v0.4): replace with p90 values learned from logged usage per (effort, step type).
+# TODO(future work): replace with p90 values learned from logged usage per (effort, step type).
 REASONING_RESERVE: dict[str, int] = {"low": 512, "medium": 2048, "high": 8192}
 ANSWER_RESERVE = 512
 

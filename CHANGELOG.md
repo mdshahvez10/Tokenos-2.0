@@ -1,5 +1,57 @@
 # Changelog
 
+## v1.0.0: final project release (2026-12-06)
+
+### Why
+The 12-task Luna check after v0.2.2 (`luna-check3`) solved every task but cost 52% more than
+the baseline, with only 30% of input cached. Its `cache_plan` events showed a learned schema
+multiplier of 0.619, fitted on 400 calls planned with *older* token factors. It shrank
+tool-schema estimates a second time (to about 0.37× the raw estimate). The planner then
+believed every first prompt was ~520 tokens, so padding never reached the cache minimum, the
+shared core never formed, and every run went lean.
+
+### Fixed
+- **Calibration learns only from the current controller's calls** (`Store.recent_usage(...,
+  controller_version=)`), and a multiplier outside 0.8–1.25 is ignored rather than trusted.
+  The static per-part factors are already measured on Luna, so a correction should be small.
+- **A missing API key is a stored run error.** It used to escape `execute_run` and leave
+  the run row `running`.
+- **Only v0.1 rows are relabelled as the lean mode**, identified by their missing catalogue
+  size. A v0.2+ TokenOS run that errored before its cache plan is no longer mislabelled.
+- **The dashboard and CSVs count errored runs the same way** (as failures). The dashboard
+  and report show a banner with the commonest error.
+- Reports and charts no longer fail or warn when a mode has zero cost or zero successes.
+- Stale docstrings: a three-layout planner, retrieval with name coverage, and the OpenAI
+  adapter verified on Luna.
+
+### Added
+- **One statistics module** (`tokenos/eval/stats.py`). The paired cost change and its
+  task-level bootstrap CI, and McNemar's test, are computed once. The terminal,
+  `summary.csv`, the report and the dashboard now show identical intervals (they could
+  differ by about a point before).
+- **The eval stops early** when 5 runs in a row end with an error, and prints the error
+  (e.g. an expired key), instead of producing 0/N after an hour. `runs.csv` gains an
+  `error` column.
+- **`calls.csv`**: every LLM call's planned tokens per prompt part against the provider's
+  counts, written next to `runs.csv`.
+- **Token estimates tab and chart.** Planned against provider-counted input tokens for every
+  call, with the 1,024-token line and the median error per mode (log axes when the baseline
+  is much larger). It is also in `report.html`.
+- **Run explorer decisions.** Policy, effort, cache layout, tool recall, the tools sent,
+  bundles, suppressed near-duplicates and the cache plan's prices. The per-call chart now
+  overlays the provider's input and cached tokens on the planned bars, and reads
+  `calls.csv` as well as the database.
+- **`python -m tokenos.demo`**: one task, baseline against TokenOS, explained decision by
+  decision and call by call, for live demos (`--warm N` warms the shared core first).
+- **`python -m tokenos.eval.report <dir> --markdown`**: the results table in Markdown. CI
+  posts it to the run page.
+- **Docs:** README rewritten as the project write-up; `docs/EVALUATION.md` (method,
+  metrics, statistics, threats to validity); `docs/DEMO.md` (presentation script and
+  likely questions).
+- `results/v1.0-mock-sweep`: the full mock sweep on this version (same numbers as v0.2.2:
+  −22%, −35%, −48% and −70% at 25, 50, 100 and 250 tools).
+- 12 new tests (71 in all; 2 live tests are skipped without an API key).
+
 ## v0.2.2: calibrated to real Luna calls, shared cache core, unambiguous task (2026-11-30)
 
 ### Why

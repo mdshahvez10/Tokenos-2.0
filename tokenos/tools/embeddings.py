@@ -3,8 +3,8 @@
 hashing : deterministic, offline, free. Signed feature hashing of words, word bigrams
           and character trigrams. It captures shared vocabulary and morphology, not
           meaning, so it is a test and CI stand-in, not a semantic model.
-openai  : text-embedding-3-small through the OpenAI embeddings API (UNVERIFIED model
-          availability for Nov 2026; check with `tests/test_openai_live.py`).
+openai  : text-embedding-3-small through the OpenAI embeddings API (UNVERIFIED for
+          this account; check with `tests/test_openai_live.py`).
 
 Vectors are cached in-process and, when a Store is given, in the `embeddings` table,
 so a catalogue is embedded once per model, not once per run.

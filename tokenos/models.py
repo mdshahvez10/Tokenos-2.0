@@ -16,8 +16,8 @@ class Component(StrEnum):
     TOOL_SCHEMA = "tool_schema"
     TASK = "task"
     TRAJECTORY = "trajectory"
-    MEMORY = "memory"  # TODO(v0.3): structured working memory
-    RAG = "rag"  # TODO(v0.3): retrieval evidence
+    MEMORY = "memory"  # TODO(future work): structured working memory
+    RAG = "rag"  # TODO(future work): retrieval evidence
 
 
 class ToolSpec(BaseModel):
@@ -124,7 +124,7 @@ class RunResult(BaseModel):
     error: str | None = None
     policy: str = ""
     catalog_size: int = 25
-    cache_strategy: str = ""  # lean | fill (TokenOS), full (baseline)
+    cache_strategy: str = ""  # lean | fill | core (TokenOS), full (baseline)
     cache_key_strategy: str = ""
     tools_exposed: int = 0
     distractor_calls: int = 0

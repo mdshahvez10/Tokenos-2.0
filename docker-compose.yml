@@ -27,8 +27,7 @@ x-app: &app
 
 services:
   postgres:
-    # pgvector image so v0.2 embeddings need no migration of infrastructure.
-    # UNVERIFIED tag: if it fails to pull, use pgvector/pgvector:pg17 or postgres:18.
+    # pgvector image, so a vector index needs no infrastructure change (embeddings are JSON for now).
     image: pgvector/pgvector:pg18
     environment:
       POSTGRES_DB: tokenos

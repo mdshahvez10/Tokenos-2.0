@@ -1,7 +1,8 @@
 """Tool registry and selection.
 
 Selection for one run:
-1. Rank every tool by Reciprocal Rank Fusion of BM25 (name-boosted) and dense cosine.
+1. Rank every tool by Reciprocal Rank Fusion of BM25 (name-boosted), dense cosine and
+   tool-name coverage.
 2. Walk the ranking for `top_k` primary tools. Of each cluster of near-duplicates
    (dense cosine at or above CLUSTER_THRESHOLD) only the best-ranked member is kept,
    so the model is not shown several copies of one idea.
@@ -12,8 +13,8 @@ Selection for one run:
 4. Fit the tool-schema budget, rendering a tool compactly when the full form would
    not fit.
 
-`ranked_rest()` exposes the next candidates, which the cache planner may use to
-fill the stable prefix up to the provider's cache threshold.
+`Selection.ranked` keeps the full ranking, from which the cache planner takes the
+next candidates when it fills the stable prefix up to the provider's cache threshold.
 """
 
 from __future__ import annotations

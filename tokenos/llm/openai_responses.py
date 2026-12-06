@@ -1,10 +1,10 @@
 """OpenAI Responses API adapter.
 
-UNVERIFIED against GPT-5.6 specifically: request/response field names follow the
-Responses API as documented for the GPT-5 family (function tools,
-`reasoning.effort`, `max_output_tokens`, `prompt_cache_key`, usage
-`input_tokens_details.cached_tokens` and `output_tokens_details.reasoning_tokens`).
-Run `tests/test_openai_live.py` with a real key before any paper experiment.
+Verified on GPT-5.6 Luna (luna-v0.1 and the luna-check runs): function tools,
+`reasoning.effort`, `max_output_tokens`, `prompt_cache_key` (cache shared across runs
+with the same key and prefix), and usage `input_tokens_details.cached_tokens` and
+`output_tokens_details.reasoning_tokens`. Terra uses the same API but is UNVERIFIED.
+`tests/test_openai_live.py` re-checks it with a real key.
 """
 
 from __future__ import annotations

@@ -37,7 +37,6 @@ def sweep(tmp_path_factory) -> Path:
                 "25,100",
                 "--modes",
                 "baseline,tokenos_lean,tokenos",
-                "--no-store",
                 "--out",
                 str(out),
                 "--label",
@@ -100,7 +99,24 @@ def test_dashboard_renders_from_the_results_folder(sweep, monkeypatch):
     at = AppTest.from_file("../apps/dashboard/app.py", default_timeout=120).run()
     assert not at.exception, [e.message for e in at.exception]
     assert [m.label for m in at.metric] == ["Baseline (all tools)", "TokenOS lean (v0.1)", "TokenOS cache-aware"]
-    assert len(at.tabs) == 5
+    assert len(at.tabs) == 6
+    assert not at.warning  # no runs ended with an error
+
+
+def test_report_has_estimate_chart_and_markdown_table(sweep):
+    from tokenos.eval.charts import calls_frame, estimate_error
+    from tokenos.eval.report import markdown_table
+
+    calls = pd.read_csv(sweep / "sweep" / "calls.csv")
+    runs = pd.read_csv(sweep / "sweep" / "runs.csv")
+    assert set(calls["run_id"]) == set(runs["run_id"])  # every run's calls are exported
+    assert calls.groupby("run_id").size().sum() == runs["llm_calls"].sum()
+    err = estimate_error(calls_frame(calls)).set_index("mode")
+    assert (err["median_rel_error"] < 0.05).all()  # the mock counts tokens the way the planner predicts
+    html = (sweep / "sweep" / "report.html").read_text()
+    assert "Token estimates against the provider" in html
+    md = markdown_table(summarize(normalize(runs)))
+    assert md.count("\n") == 1 + 6 and "| reference |" in md and "TokenOS cache-aware" in md
 
 
 def test_run_explorer_chart_builds_from_stored_usage():
@@ -115,4 +131,5 @@ def test_run_explorer_chart_builds_from_stored_usage():
     r = asyncio.run(execute_run(RunRequest(task_id="cancel-follow-C101", mode="tokenos", catalog_size=50), store=store))
     usage = pd.DataFrame(store.get_usage(r.run_id))
     fig = fig_run_steps(usage, LIGHT)
-    assert len(fig.data) == 4 and len(fig.data[0].x) == r.llm_calls
+    assert len(fig.data) == 6 and len(fig.data[0].x) == r.llm_calls  # 4 planned parts + provider input, cached
+    assert list(fig.data[4].y) == list(usage["input_tokens"])

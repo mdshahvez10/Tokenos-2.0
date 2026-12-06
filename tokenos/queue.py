@@ -2,7 +2,7 @@
 
 Each job is {"run_id": ..., "request": RunRequest}. The run row already exists
 (created by the API), so a crashed worker leaves a visible 'queued'/'running' row.
-TODO(v0.6): visibility timeout and re-queue for runs stuck in 'running'.
+TODO(future work): visibility timeout and re-queue for runs stuck in 'running'.
 """
 
 from __future__ import annotations

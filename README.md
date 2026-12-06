@@ -1,249 +1,261 @@
 # TokenOS
 
-A budget-aware runtime for LLM agents. TokenOS decides what goes into each LLM
-call: which tools, how much history, how much reasoning effort. It works under an
-explicit per-call cap and per-task budget, and it records exactly where every token
-and rupee went.
+**A budget-aware runtime for LLM agents.** For every LLM call, TokenOS decides which tools
+the model sees, how much history it keeps and how much reasoning effort it uses. It also
+decides how to lay the prompt out so the provider's prompt cache pays off. Every token and
+every dollar is recorded against the provider's own usage report.
 
-**Status: v0.2.** The sandbox has three domains: commerce, CRM and calendar. It has
-25 real MCP tools on 3 servers, plus up to 253 distractor tools on a 4th server, and
-67 state-checked tasks across 10 intents. Retrieval combines keyword, embedding and
-name-match ranking with dependency bundling. A cache-aware planner decides when it is
-cheaper to send *more* tokens. See [CHANGELOG.md](CHANGELOG.md).
+Final-year B.Tech (AIML) major project · **v1.0.0** · [CHANGELOG](CHANGELOG.md) ·
+[Evaluation method](docs/EVALUATION.md) · [Demo script](docs/DEMO.md)
 
-## What the v0.1 real-model run taught us
+---
 
-`results/luna-v0.1` holds 282 runs on GPT-5.6 Luna: 47 tasks × 2 modes × 3 repeats,
-with 16 tools.
+## The problem
 
-| | Baseline | TokenOS v0.1 |
+A tool-using agent normally sends the definition of *every* tool on *every* call. With 25
+tools that is a few thousand tokens per call; with 250 tools it is ~17,000. Cost grows with
+the size of the tool catalogue, not with the difficulty of the task.
+
+The obvious fix is to send only the tools the task needs. Our first real-model run showed
+it is not enough:
+
+| GPT-5.6 Luna, 47 tasks × 3 repeats, 16 tools (`results/luna-v0.1`) | Baseline | TokenOS v0.1 |
 |---|---|---|
 | Success | 141/141 | 141/141 |
 | Tokens per success | 6,014 | 3,465 (**−42%**) |
 | Cost per success | 613 µ$ | 731 µ$ (**+19%**) |
-| Cache-hit ratio | 69% | 17% |
+| Share of input served from cache | 69% | 17% |
 
-All of the extra cost was uncached input (+192 µ$ per run). OpenAI caches a prompt
-prefix only from 1,024 tokens, and TokenOS's prompts averaged 735–978 tokens, so 62%
-of its runs got no caching. Fewer tokens does not mean lower cost. v0.2 is built
-around that result.
+**Fewer tokens cost more.** OpenAI caches a prompt prefix only once it reaches 1,024
+tokens, and then bills it at 10% of the normal price. The lean prompts (735–978 tokens)
+stayed under that line, so 62% of TokenOS runs got no caching at all. The baseline's large
+prompts did get cached.
 
-## What the first v0.2 check on Luna taught us (`luna-check`)
+TokenOS v1.0 therefore optimises **cost, not tokens**. It retrieves the tools a task needs
+and then prices three prompt layouts in the provider's real tokens: lean, padded past the
+cache minimum, or a shared opening reused by every run. It picks the cheapest of the three.
 
-Three tasks, one repeat each. Comparing each of the 14 calls' planned tokens with
-Luna's counts showed:
+## Results
 
-- **The cache rule is exactly as modelled.** A call is cached only when the previous
-  prompt reached 1,024 tokens. TokenOS's first prompts were really 900–909 tokens,
-  not the ~1,120 planned, so caching only started at call 4.
-- **Parts of a request tokenize differently.** Function definitions come out at 0.79×
-  the estimate and JSON history at 1.68×. A per-part fit predicts all 12 comparable
-  calls to within 11 tokens.
-- **Runs share cache.** The baseline's very first call was cached across runs (89%),
-  so a prefix that is identical from run to run is worth having.
-- **One task was ambiguous.** "Refund the oldest order, but only if it is still
-  eligible" was read as "refund the oldest *eligible* order". It is reworded.
+### Harness check: mock model calibrated to Luna (`results/v1.0-mock-sweep`)
 
-## v0.2.2 results (mock model calibrated to those calls; harness check only)
+67 tasks, all solved by every mode. Cost per 1,000 successful tasks, and the paired change
+against the baseline with a task-level bootstrap 95% CI:
 
-`python -m tokenos.eval.cli --catalog-sizes 25,50,100,250 --modes baseline,tokenos_lean,tokenos`
-gives the following for 67 tasks, all 67/67 successful. Cost per success is in µ$;
-the change is versus the baseline with a paired-bootstrap 95% CI.
+| Tools | Baseline | TokenOS lean (v0.1 behaviour) | **TokenOS cache-aware** | Cache hit (cache-aware) |
+|---|---|---|---|---|
+| 25 | $0.562 | $0.782 · +39% [+33, +46] | **$0.437 · −22% [−26, −18]** | 90% |
+| 50 | $0.665 | $0.765 · +15% [+10, +21] | **$0.435 · −35% [−38, −31]** | 91% |
+| 100 | $0.862 | $0.765 · −11% [−16, −7] | **$0.450 · −48% [−51, −45]** | 89% |
+| 250 | $1.449 | $0.772 · −47% [−50, −44] | **$0.441 · −70% [−72, −67]** | 90% |
 
-| Tools | Baseline | `tokenos_lean` (v0.1 behaviour) | `tokenos` (cache-aware, shared core) |
-|---|---|---|---|
-| 25 | 562 | 782, +39% [+33, +46] | **437, −22% [−27, −18]** |
-| 50 | 665 | 765, +15% [+9, +20] | **435, −35% [−38, −31]** |
-| 100 | 862 | 765, −11% [−16, −7] | **450, −48% [−51, −45]** |
-| 250 | 1,449 | 772, −47% [−50, −44] | **441, −70% [−72, −67]** |
+The mock reproduces Luna's token counts per prompt part and its cache rule. It also
+reproduces the real v0.1 finding: the lean layout is more expensive at small catalogues.
+Cache-aware TokenOS costs about the same at every catalogue size. **These are simulator
+numbers. The real-model run below is the result to report.**
 
-The mock now reproduces Luna's per-part token counts and cache rule. The lean
-layout reproduces the real v0.1 finding (more expensive at small catalogues).
-Cache-aware TokenOS is cheaper at every size because of its **shared core**: the
-tools retrieval chooses most often, in a fixed order, form an opening that every
-run shares, so even the first call of a run is usually cached (89–91% cache hit,
-against 21–23% for lean). **Only a real model run can confirm these numbers.**
+### What the real-model checks taught us
 
-## Architecture
+| Check | Finding | What changed |
+|---|---|---|
+| `luna-v0.1` (282 runs) | −42% tokens but +19% cost: prompts under the 1,024-token cache minimum | Cache planner (v0.2) |
+| `luna-check` (3 tasks) | The planner thought the first prompt was ~1,120 tokens; Luna counted ~905. Tool definitions tokenize at 0.79× our estimate and JSON history at 1.68× | Separate token factors for each prompt part, fitted to within 11 tokens (v0.2.2) |
+| `luna-check` | The cache rule is exactly as modelled, and runs share cache when the prefix and `prompt_cache_key` match | The shared-core layout (v0.2.2) |
+| `luna-check` | One task was ambiguous ("refund the oldest order if eligible") | Task reworded |
+| `luna-check3` (12 tasks) | Success 12/12, but **+52% cost** and only 30% cache. The learned calibration had been fitted on 400 calls planned with *older* factors, so it shrank tool-schema estimates twice and every run chose the lean layout | Calibration now learns only from the current version's calls and is bounded to 0.8–1.25 (v1.0) |
+
+### Final real-model experiment (to run)
+
+```bash
+docker compose exec worker python -m tokenos.eval.cli --model gpt-5.6-luna \
+  --catalog-sizes 25,100,250 --modes baseline,tokenos_lean,tokenos --label luna-v1.0
+docker compose exec worker python -m tokenos.eval.report results/luna-v1.0 --markdown
+```
+
+That is 603 runs (about an hour) costing roughly $1–2. Paste the Markdown table here.
+[docs/EVALUATION.md](docs/EVALUATION.md) lists the questions it answers.
+
+## How it works
 
 ```mermaid
 flowchart LR
-  C[Client / eval CLI] -->|POST /v1/runs| API[FastAPI]
-  API -->|enqueue| Q[(Redis)]
-  Q --> W[Worker]
-  W --> R[Run loop]
-  R --> CTL[Controller<br/>policy templates]
-  R --> TM[Tool registry<br/>BM25 + dense + name RRF<br/>dedupe, dependency bundles]
-  R --> CP[Cache planner<br/>lean vs fill-to-threshold]
-  R --> PC[Prompt compiler<br/>stable prefix first]
-  PC --> LLM[LLM adapter<br/>mock or OpenAI Responses]
-  LLM -->|tool calls| MCP[Multi-server MCP adapter, SDK v2]
-  MCP --> S1[commerce] & S2[crm] & S3[calendar] & S4[ops distractors]
-  R --> L[Ledger<br/>per-call cap + task budget]
-  R --> DB[(Postgres: runs, usage_events,<br/>run_events, artifacts, embeddings)]
-  DB --> D[Streamlit dashboard]
+  T[Task] --> CTL[Controller<br/>policy, effort, budgets]
+  CTL --> REG[Tool retrieval<br/>BM25 + dense + name, RRF<br/>dedupe, dependency bundles]
+  REG --> CP[Cache planner<br/>lean / fill / core,<br/>priced in real tokens]
+  CAL[Calibration<br/>learned from logged calls] --> CP
+  CP --> PC[Prompt compiler<br/>stable prefix first]
+  PC --> LLM[LLM<br/>mock or OpenAI Responses]
+  LLM -->|tool calls| MCP[MCP servers<br/>commerce, CRM, calendar,<br/>+ up to 253 distractors]
+  MCP -->|compacted results| PC
+  LLM --> L[Ledger<br/>provider usage, budgets]
+  L --> DB[(Postgres)]
+  DB --> CAL
+  DB --> D[Dashboard and reports]
 ```
 
-| Module | File | What it does |
-|---|---|---|
-| Controller | `tokenos/controller.py` | Picks a policy template from task features (verbs, emails, IDs, people's names); sets component budgets, tool top-k and reasoning **effort** |
-| Tool registry | `tokenos/tools/registry.py` | Fuses BM25, dense similarity and tool-name coverage with RRF; suppresses near-duplicates; bundles each tool with read-only tools that produce its required IDs; renders compactly only when over budget |
-| Embeddings | `tokenos/tools/embeddings.py` | `hashing` (offline, deterministic) or `openai` (text-embedding-3-small); vectors cached in the `embeddings` table |
-| Schema rendering | `tokenos/tools/render.py` | `raw` for the baseline; `full` drops JSON-Schema `title` noise; `compact` keeps the first sentence of the description |
-| Cache planner | `tokenos/cache.py` | Prices three layouts in real tokens and picks the cheapest: *lean*; *fill* (pad with the next-best tools past 1,024 + 128); *core* (a shared opening of the most-selected tools in a fixed order, cached across runs). Expected calls are learned from past runs |
-| Tokens | `tokenos/tokens.py` | Estimates calibrated per model *and per prompt part* (Luna: text 0.765×, tool schemas 0.604×, history 1.284× the raw estimate) |
-| Calibration | `tokenos/calibration.py` | Refits those per-part factors from logged calls (planned breakdown against provider counts) |
-| Prompt compiler | `tokenos/compiler.py` | System → tools (append-only) → task → trajectory, for prefix caching; the prefix hash keys the provider cache |
-| Ledger | `tokenos/ledger.py` | Per-task budget; reconciles against provider usage after every call |
-| Run loop | `tokenos/agent/runner.py` | `baseline`, `tokenos_lean`, `tokenos`; truncation guard; counts distractor calls |
-| MCP | `tokenos/mcp_adapter.py` | SDK v2 client; `MultiServerAdapter` routes calls across servers by tool name |
-| Sandbox | `tokenos/envs/` | `sandbox.py` (state and real tools), `catalog.py` (servers and distractors), `tasks.py` (67 tasks with state-diff checkers) |
-| Storage | `tokenos/storage/db.py` | Postgres or SQLite; **additive auto-migration** keeps v0.1 databases working |
-| Eval | `tokenos/eval/cli.py` | Catalogue sweeps; cost split into uncached, cached and output; paired bootstrap CI and McNemar test against the baseline; writes `report.html` |
-| Charts and report | `tokenos/eval/charts.py`, `report.py` | One set of Plotly charts for the dashboard and for single-file HTML reports |
+One run, step by step:
 
-### Modes
+1. **Controller** (`tokenos/controller.py`). Reads transparent task features (action
+   verbs, emails, IDs, people's names) and picks a policy: `DIRECT`, `TOOL_LIGHT` or
+   `MULTI_STEP`. The policy sets the per-component token budgets, the tool top-k and
+   the reasoning **effort**.
+2. **Tool retrieval** (`tokenos/tools/registry.py`). Fuses BM25, embedding similarity
+   and tool-name coverage with Reciprocal Rank Fusion. It keeps one tool per cluster of
+   near-duplicates, and bundles each tool with the read-only tools that produce the IDs
+   it needs (`refund_order` needs `eligibility_token`, so `check_refund_eligibility`
+   comes too).
+3. **Cache planner** (`tokenos/cache.py`). Prices three layouts with the billing
+   table, in the provider's real tokens, and takes the cheapest:
+   - **lean**: just the retrieved tools.
+   - **fill**: the same tools plus the next-best-ranked ones, until the first prompt
+     passes 1,024 + 128 tokens.
+   - **core**: the tools retrieval picks most often, in a fixed order, as an opening
+     that is identical for every run. Other runs keep it warm, so even call 1 is cached.
+4. **Token estimates** (`tokenos/tokens.py`, `tokenos/calibration.py`). Separate factors
+   per prompt part, measured on Luna: text 0.765×, tool schemas 0.604× and history
+   1.284× the raw 4-characters-per-token estimate. A least-squares refit from logged
+   calls corrects them, using only calls made by the current version.
+5. **Prompt compiler** (`tokenos/compiler.py`). Orders the prompt system → tools →
+   task → history, so the prefix stays cacheable. It externalises old tool results when
+   history exceeds its budget; the raw results stay in the artifact store.
+6. **Ledger** (`tokenos/ledger.py`). Enforces a per-call cap and a per-task budget, and
+   records the provider's reported usage (never the estimates).
 
-| Mode | Tools | Results | Cache planner |
+### Modes compared
+
+| Mode | Tools | Tool results | Cache planner |
 |---|---|---|---|
 | `baseline` | every tool, raw MCP schemas | raw | none; not bound by TokenOS budgets |
-| `tokenos_lean` | retrieval + bundles, cleaned schemas | compacted, evidence refs | off (the v0.1 behaviour, kept as an ablation) |
+| `tokenos_lean` | retrieval + bundles, cleaned schemas | compacted, with evidence refs | off (the v0.1 behaviour, kept as an ablation) |
 | `tokenos` | same | same | on |
 
-All modes use the same `TOKENOS_CACHE_KEY_STRATEGY` (default `prefix`), so the
-ablation changes only the planner.
+### The benchmark
 
-### Distractors
-
-The distractors are of two kinds, added in a fixed order:
-
-- **Near-duplicates of real tools that do something else.** Examples:
-  `refund_payment` refunds at the gateway and doesn't touch the order;
-  `apply_discount_code` only affects *future* orders; `schedule_reminder` is private
-  to the agent. Calling one changes records that the task's checker doesn't allow,
-  so the run fails.
-- **Plausible tools from 12 other business domains.** Reads return empty results and
-  writes record a side effect, which is also a failure.
+- **Domains:** commerce (16 tools), CRM (5) and calendar (4) on three MCP servers.
+- **Distractors:** up to 253 more tools on a fourth server. These are 13 near-duplicates
+  with different effects (e.g. `refund_payment` refunds at the gateway without updating
+  the order) and 240 plausible tools from 12 other business domains.
+- **Tasks:** 67 tasks across 10 intents, including the cross-domain "cancel the order and
+  book a follow-up call".
+- **Success checking:** by **state diff**, not by reading the answer. Every task has a
+  checker that compares the sandbox before and after, and calling a write distractor
+  fails the task.
 
 ## Quick start
 
-### Local, no services (SQLite, in-process runs)
+### Local, no services (SQLite, in-process)
 
 ```bash
-python3.13 -m venv .venv && source .venv/bin/activate
+python3.13 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.lock -r requirements-dev.lock && pip install --no-deps -e .
-pytest -q
+pytest -q                                                   # 71 tests, offline (2 live ones skip)
+python -m tokenos.demo                                      # one task, baseline vs TokenOS, explained
 python -m tokenos.eval.cli --catalog-sizes 25,250 --modes baseline,tokenos_lean,tokenos
-uvicorn apps.api.main:app --reload       # http://localhost:8000/docs
-streamlit run apps/dashboard/app.py      # http://localhost:8501
+streamlit run apps/dashboard/app.py                         # http://localhost:8501
 ```
 
 ### Full stack with Docker Compose
 
 ```bash
-cp .env.example .env
-GIT_COMMIT=$(git rev-parse --short HEAD) docker compose up --build -d
+cp .env.example .env                       # add TOKENOS_OPENAI_API_KEY for real-model runs
+docker compose up --build -d
 curl localhost:8000/healthz
-curl -X POST localhost:8000/v1/runs -H 'content-type: application/json' \
-     -d '{"task_id":"cancel-follow-C101","mode":"tokenos","catalog_size":250}'
+docker compose exec worker python -m tokenos.demo --catalog-size 250
 ```
 
-The services are `api` (8000), `worker`, `postgres`, `redis`, `mcp-sandbox` (8100;
-`MCP_CATALOG_SIZE` sets its tool count) and `dashboard` (8501). A v0.1 database is
-migrated automatically on first start.
+The services are `api` (8000), `worker`, `postgres`, `redis`, `mcp-sandbox` (8100) and
+`dashboard` (8501). `./results` is mounted into the containers, so evaluation output
+appears on your machine. Databases from older versions are migrated automatically.
 
 ## Seeing the results
 
-- **Dashboard** (`localhost:8501`, or `streamlit run apps/dashboard/app.py`): pick an
-  evaluation and every chart summarises all its runs, with no task to choose. The
-  Overview tab has cost and tokens against catalogue size with 95% CIs. The other
-  tabs show where the money goes, a heatmap by task type, cache and tool counts, and
-  a run explorer (click a row) for single runs. Its source is either the database or
-  the `results/` folder.
-- **HTML report**: every eval writes `results/<label>/report.html`, the same charts
-  in one file for sharing or a viva. Run `python -m tokenos.eval.report results/<label> --offline`
-  for a copy that opens without internet.
+- **Dashboard** (`localhost:8501`). Pick an evaluation; every chart summarises all its
+  runs. The tabs:
+  - **Overview:** cost and tokens against catalogue size, with CIs.
+  - **Cost breakdown:** uncached, cached and output cost.
+  - **By task type:** a heatmap of cost change against the baseline.
+  - **Cache and tools:** cache-hit share and tools sent per call.
+  - **Token estimates:** planned against provider-counted tokens for every call.
+  - **Run explorer:** what TokenOS decided for one run, and each call's tokens and cost.
 
-## The next real experiment (v0.2 on Luna)
-
-```bash
-docker compose exec worker python -m tokenos.eval.cli --model gpt-5.6-luna \
-  --catalog-sizes 25,100,250 --modes baseline,tokenos_lean,tokenos --repeats 1 --label luna-v0.2
-```
-
-Results appear in `./results/luna-v0.2/` on your machine, because Compose mounts
-the folder: `runs.csv`, `summary.csv` and `report.html`.
-
-That is 603 runs, about an hour at ~6 seconds each. The estimated cost is $1–2, dominated by the 250-tool baseline at
-about 17k tokens of schemas per call. Run `--repeats 3` once the first pass looks
-right. Results to compare:
-
-1. Does `tokenos` beat `baseline` on cost at 25 tools on a real model, which v0.1 did not?
-2. Does `tokenos_lean` reproduce v0.1's +19%?
-3. Does any mode call a distractor, and does that cost it success?
-4. With `prefix` cache keys, how much do runs reuse each other's cache? Compare
-   `cache_hit_ratio` with v0.1's 69% and 17%.
-
-For semantic retrieval on the real run, set `TOKENOS_EMBEDDER=openai`. Embedding the
-250-tool catalogue once costs a fraction of a cent.
+  A banner appears if any runs ended with an error.
+- **Evaluation folder** `results/<label>/`:
+  - `runs.csv`: one row per run.
+  - `calls.csv`: one row per LLM call.
+  - `summary.csv`: per mode and size, with the CIs and the McNemar test.
+  - `report.html`: the charts in one file; add `--offline` to embed plotly.
+- **Markdown table** for a thesis or slides: `python -m tokenos.eval.report results/<label> --markdown`.
+- **Live demo:** `python -m tokenos.demo --task <id> --catalog-size <n> [--model gpt-5.6-luna] [--warm 12]`.
 
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/v1/runs` | `{task_id, mode, model?, catalog_size? (25-278), budget?}` → 202 |
-| `GET` | `/v1/runs/{id}` | Status, success, usage (input/cached/output/reasoning), cost, cache strategy, config |
-| `GET` | `/v1/runs/{id}/events` | Per-call usage with component breakdown; allocation, tool selection, cache plan and tool events |
+| `POST` | `/v1/runs` | `{task_id, mode, model?, catalog_size? (25–278), budget?}` → 202 |
+| `GET` | `/v1/runs/{id}` | Status, success, usage, cost, cache layout, config |
+| `GET` | `/v1/runs/{id}/events` | Per-call usage with planned breakdown; allocation, tool selection, cache plan and tool events |
 | `GET` | `/v1/tasks` | Benchmark task list |
-| `GET` | `/healthz` | Database and Redis checks |
+| `GET` | `/healthz` | Database and Redis checks, version |
 
-## Design decisions in force
+## Design decisions
 
-1. **Two budgets.** A per-call input cap and a per-task cumulative budget, both
-   applied to TokenOS modes; the baseline is the unconstrained reference. The ledger
-   uses provider usage, never estimates.
-2. **Reasoning is an effort setting** (low, medium or high). It is never a token
-   share. A truncated response is retried once at lower effort, and the retry is
-   billed.
-3. **Per-component budgets.** Items are ranked within their component, and scores
-   from different components are never compared.
-4. **Cost, not tokens, is the objective.** The cache planner may add tokens when
-   that is cheaper.
-5. **Raw artifacts are never deleted.**
-6. **Interfaces isolate providers and the MCP SDK.**
-7. **Reproducibility.** Every run stores the model, controller version, benchmark
-   version, git commit, catalogue size, cache-key strategy and embedder. Every call
-   stores its prefix hash and raw usage.
+1. **Cost, not tokens, is the objective.** The planner adds tokens when that is cheaper.
+2. **Two budgets.** A per-call input cap and a per-task budget, applied to TokenOS modes.
+   The baseline is the unconstrained reference.
+3. **Accounting uses provider usage, never estimates.** Estimates are used only for
+   planning, and their error is measured on every call.
+4. **Reasoning is an effort setting** (low, medium or high), never a token share. A
+   truncated response is retried once at lower effort, and the retry is billed.
+5. **Per-component budgets.** Items are ranked within their component, and scores from
+   different components are never compared.
+6. **Raw artifacts are never deleted.** Compaction and externalisation change only
+   what goes into the context.
+7. **Interfaces isolate the provider and the MCP SDK** (`tokenos/llm/`, `tokenos/mcp_adapter.py`).
+8. **Reproducibility.** Every run stores the model, controller and benchmark versions,
+   the git commit, catalogue size, cache-key strategy and embedder. Every call stores
+   its planned breakdown, prefix hash and raw usage.
 
-## Known gaps and UNVERIFIED items
+## Limitations
 
-- **Verified (luna-check):** OpenAI shares cache across runs with the same prefix
-  and `prompt_cache_key`.
-- **UNVERIFIED:** the availability of `text-embedding-3-small`. Run
-  `pytest tests/test_openai_live.py`.
-- **UNVERIFIED:** whether Terra shares Luna's token factor (0.765).
-- The shared core needs about ten prior TokenOS runs before it forms. Until then the
-  planner uses per-task fill, and `--no-store` runs never form a core.
-- The planner learns expected calls per policy from stored runs. With no history it
-  uses defaults (4 for `TOOL_LIGHT`, 5 for `MULTI_STEP`). In the mock, that gave −4%
-  at 25 tools instead of −9%.
-- The cache planner's growth per step (110 tokens) is a fixed default.
-  TODO(v0.4): learn it from `usage_events`.
-- The mock never calls distractors, so distractor confusion is measured only on
-  real models.
-- The near-duplicate threshold (cosine 0.88) is tuned for the hashing embedder. With
-  OpenAI embeddings it needs recalibrating on the catalogue.
-- The controller still decides once per task. Re-budgeting during the run is v0.4.
-- pgvector is not used yet: at 278 tools in-memory search is instant. The v0.3
-  document corpus is where an index pays off.
-- No confirmation gate for destructive tools, and no injection tests yet (v0.6).
+- **The headline numbers are from a simulator** until the `luna-v1.0` run is done. The
+  mock never calls a distractor, so distractor confusion is measured only on real models.
+- **Single provider.** Token factors and the cache rule were measured on GPT-5.6 Luna.
+  Terra is assumed to match (UNVERIFIED); other providers need their own factors.
+- **The shared core needs history.** It needs about ten prior TokenOS runs before it
+  forms, and its price assumes a steady stream of tasks that keeps it warm. A single
+  isolated task pays to write the cache.
+- **Heuristic controller.** It decides once per task; there is no re-budgeting during
+  the run.
+- **Hashing embedder by default.** It captures vocabulary, not meaning. The
+  near-duplicate threshold (cosine 0.88) is tuned for it, and `TOKENOS_EMBEDDER=openai`
+  would need retuning.
+- **Synthetic tasks.** The tasks are templated and the sandbox is synthetic. They are
+  realistic in structure but not drawn from real user traffic.
+- **No production hardening.** There is no authentication on the API, no confirmation
+  gate for destructive tools and no prompt-injection tests.
 
-## Roadmap
+## Future work
 
-| Release | Scope |
-|---|---|
-| v0.3 | Documents domain and warranty corpus (pgvector); RAG gate; MMR; working memory; trajectory manager |
-| v0.4 | Re-budgeting during the run; per-step effort; learned reasoning reserves and growth; output-token control (output is now the largest cost component) |
-| v0.5 | ToolHop and HotpotQA subsets; once-per-task bandit baseline; dev/test splits; Pareto plots; ablation runner |
-| v0.6 | Redaction, injection tests, confirmation gate, rate limits, idempotency, Prometheus, runbook, Helm |
-| v0.7+ | Calibrated P(needed); contextual bandit; model routing |
+- **Learn more from logged usage:** history growth per call, reasoning reserves and
+  expected calls per intent, instead of fixed defaults.
+- **Re-budget during the run** and set effort per step. Output is now the largest cost
+  component.
+- **A document domain with RAG**, using pgvector, and a gate that decides when retrieval
+  is worth its tokens.
+- **Public benchmarks** (ToolHop, HotpotQA subsets), dev/test splits and a learned
+  (bandit) controller.
+- **Security:** redaction, injection tests, a confirmation gate, rate limits and auth.
+
+## Repository layout
+
+```
+tokenos/            runtime: controller, tools/, cache, calibration, compiler, ledger, agent/runner
+tokenos/envs/       sandbox state, MCP servers, distractor catalogue, 67 tasks with checkers
+tokenos/llm/        mock (Luna-calibrated) and OpenAI Responses adapters
+tokenos/eval/       eval CLI, shared statistics, charts, HTML/Markdown report
+tokenos/demo.py     one-task explanation for live demos
+apps/api, apps/dashboard
+tests/              71 tests (2 live tests skipped without an API key)
+results/            evaluations: luna-v0.1, luna-check, v1.0-mock-sweep, ...
+docs/               EVALUATION.md (method), DEMO.md (presentation script)
+```

@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
+from tokenos.eval.stats import paired_cost_change
 from tokenos.pricing import PRICES
 
 MODE_ORDER = ["baseline", "tokenos_lean", "tokenos"]
@@ -83,6 +84,7 @@ def normalize(rows: pd.DataFrame) -> pd.DataFrame:
         df["eval_label"] = df["label"]
     if "catalog_size" not in df:
         df["catalog_size"] = np.nan
+    legacy = df["catalog_size"].isna()  # v0.1 rows: no catalogue sweep, no cache planner
     df["catalog_size"] = df["catalog_size"].fillna(16).astype(int)  # v0.1 used the 16-tool commerce catalogue
     for col, default in [
         ("repeat", 0),
@@ -96,8 +98,13 @@ def normalize(rows: pd.DataFrame) -> pd.DataFrame:
             df[col] = default
     df["success"] = df["success"].astype(bool)
     # v0.1 had no cache planner: its "tokenos" mode is what v0.2 calls "tokenos_lean".
-    df["cache_strategy"] = df["cache_strategy"].fillna("")
-    df.loc[(df["mode"] == "tokenos") & (df["cache_strategy"] == ""), "mode"] = "tokenos_lean"
+    df["cache_strategy"] = df["cache_strategy"].astype(object).fillna("")
+    df.loc[legacy & (df["mode"] == "tokenos"), "mode"] = "tokenos_lean"
+    if "status" not in df:
+        df["status"] = "completed"
+    if "error" not in df:
+        df["error"] = ""
+    df["error"] = df["error"].astype(object).fillna("")
     df["intent"] = df["task_id"].str.rsplit("-", n=1).str[0]
     prices = df["model"].map(lambda m: PRICES.get(m, PRICES["gpt-5.6-luna"]))
     df["uncached input"] = (df["input_tokens"] - df["cached_input_tokens"]) * prices.str[0] / 1e6
@@ -105,6 +112,19 @@ def normalize(rows: pd.DataFrame) -> pd.DataFrame:
     df["output"] = df["output_tokens"] * prices.str[2] / 1e6
     df["total_tokens"] = df["input_tokens"] + df["output_tokens"]
     return df
+
+
+def error_summary(df: pd.DataFrame) -> tuple[int, str]:
+    """How many runs ended with an infrastructure error (e.g. a rejected API key), and the commonest message.
+
+    Such runs count as failures in every summary, so a large number means the evaluation, not
+    the agent, went wrong.
+    """
+    errs = df[df["status"] == "error"]
+    if errs.empty:
+        return 0, ""
+    msgs = errs["error"].replace("", "no message recorded")
+    return len(errs), str(msgs.value_counts().index[0])
 
 
 def _boot(n: int, iters: int, seed: int = 0) -> np.ndarray:
@@ -147,22 +167,21 @@ def summarize(df: pd.DataFrame, iters: int = 1000) -> pd.DataFrame:
     summary["vs_baseline_lo"] = np.nan
     summary["vs_baseline_hi"] = np.nan
     for size in summary["catalog_size"].unique():
-        base = df[(df.catalog_size == size) & (df["mode"] == "baseline")].groupby("task_id")["billed_cost_usd"].sum()
+        at = df[df.catalog_size == size]
+        base = at[at["mode"] == "baseline"].groupby(["task_id", "repeat"])["billed_cost_usd"].sum()
         if base.empty:
             continue
         for mode in summary.loc[summary.catalog_size == size, "mode"]:
             if mode == "baseline":
                 continue
-            other = df[(df.catalog_size == size) & (df["mode"] == mode)].groupby("task_id")["billed_cost_usd"].sum()
-            both = pd.concat([base, other], axis=1, join="inner").to_numpy()
-            if len(both) == 0:
+            other = at[at["mode"] == mode].groupby(["task_id", "repeat"])["billed_cost_usd"].sum()
+            # Pair by (task, repeat), then sum each task's repeats: the task is the resampling unit.
+            both = pd.concat([base, other], axis=1, join="inner").groupby(level=0).sum().to_numpy()
+            change = paired_cost_change(both[:, 0], both[:, 1]) if len(both) else None
+            if change is None:  # no pairs, or the baseline cost nothing
                 continue
-            idx = _boot(len(both), iters, seed=1)
-            rel = np.sort(both[:, 1][idx].sum(1) / both[:, 0][idx].sum(1) - 1)
             m = (summary.catalog_size == size) & (summary["mode"] == mode)
-            summary.loc[m, "vs_baseline"] = both[:, 1].sum() / both[:, 0].sum() - 1
-            summary.loc[m, "vs_baseline_lo"] = rel[int(0.025 * iters)]
-            summary.loc[m, "vs_baseline_hi"] = rel[int(0.975 * iters) - 1]
+            summary.loc[m, ["vs_baseline", "vs_baseline_lo", "vs_baseline_hi"]] = change
     order = {m: i for i, m in enumerate(MODE_ORDER)}
     return summary.sort_values(["catalog_size", "mode"], key=lambda s: s.map(order) if s.name == "mode" else s)
 
@@ -174,7 +193,7 @@ def intent_change(df: pd.DataFrame, mode: str) -> pd.DataFrame:
         b = g[g["mode"] == "baseline"].groupby("task_id")["billed_cost_usd"].sum()
         o = g[g["mode"] == mode].groupby("task_id")["billed_cost_usd"].sum()
         both = pd.concat([b, o], axis=1, join="inner")
-        if len(both):
+        if len(both) and both.iloc[:, 0].sum() > 0:
             rows.append(
                 {
                     "catalog_size": size,
@@ -469,7 +488,8 @@ def fig_tradeoff(summary: pd.DataFrame, t: Theme) -> go.Figure:
 def fig_intent_heatmap(changes: pd.DataFrame, t: Theme, mode: str) -> go.Figure:
     pivot = changes.pivot(index="intent", columns="catalog_size", values="change").sort_index()
     z = pivot.to_numpy() * 100
-    lim = max(10.0, float(np.nanmax(np.abs(z)))) if z.size else 10.0
+    finite = np.abs(z[np.isfinite(z)]) if z.size else np.array([])
+    lim = max(10.0, float(finite.max())) if finite.size else 10.0
     neg, mid, pos = t.diverging
     xs, ys = [f"{c} tools" for c in pivot.columns], list(pivot.index)
     fig = go.Figure(
@@ -568,8 +588,110 @@ def fig_tools(summary: pd.DataFrame, t: Theme) -> go.Figure:
     )
 
 
+def calls_frame(calls: pd.DataFrame) -> pd.DataFrame:
+    """Per-call rows from calls.csv or from the database to one shape (planned_* columns, retry as bool)."""
+    df = calls.copy()
+    if "breakdown" in df and "planned_tool_schema" not in df:
+        for part in ("system", "tool_schema", "task", "trajectory"):
+            df[f"planned_{part}"] = df["breakdown"].map(lambda b, p=part: (b or {}).get(p, 0))
+    df["retry"] = df["retry"].fillna(False).astype(bool)
+    return df
+
+
+def estimate_error(calls: pd.DataFrame) -> pd.DataFrame:
+    """Median and 90th-percentile absolute error of planned vs provider input tokens, per mode."""
+    df = calls[(~calls["retry"]) & (calls["input_tokens"] > 0)].copy()
+    df["abs_err"] = (df["planned_input_tokens"] - df["input_tokens"]).abs()
+    df["rel_err"] = df["abs_err"] / df["input_tokens"]
+    g = df.groupby("mode")
+    out = pd.DataFrame(
+        {
+            "calls": g.size(),
+            "median_abs_error": g["abs_err"].median(),
+            "p90_abs_error": g["abs_err"].quantile(0.9),
+            "median_rel_error": g["rel_err"].median(),
+        }
+    ).reset_index()
+    return out.sort_values("mode", key=lambda s: s.map({m: i for i, m in enumerate(MODE_ORDER)}))
+
+
+def fig_estimate_accuracy(calls: pd.DataFrame, t: Theme) -> go.Figure:
+    """Every LLM call: TokenOS's planned input tokens against the provider's count.
+
+    Points on the diagonal mean the planner's threshold decisions are made in the
+    provider's real tokens; luna-check showed what happens when they are not.
+    """
+    df = calls[(~calls["retry"]) & (calls["input_tokens"] > 0)]
+    fig = go.Figure()
+    top = float(max(df["planned_input_tokens"].max(), df["input_tokens"].max())) * 1.05 if len(df) else 1.0
+    fig.add_trace(
+        go.Scatter(
+            x=[0, top],
+            y=[0, top],
+            mode="lines",
+            line={"color": t.ink2, "width": 1, "dash": "dash"},
+            name="Planned = actual",
+            hoverinfo="skip",
+        )
+    )
+    errs = estimate_error(calls).set_index("mode") if len(df) else pd.DataFrame()
+    for mode in [m for m in MODE_ORDER if m in set(df["mode"])]:
+        s = df[df["mode"] == mode]
+        med = errs.loc[mode, "median_abs_error"] if mode in errs.index else float("nan")
+        fig.add_trace(
+            go.Scatter(
+                x=s["planned_input_tokens"],
+                y=s["input_tokens"],
+                mode="markers",
+                name=f"{MODE_LABEL[mode]} · median error {med:,.0f}",
+                marker={"color": t.modes[mode], "size": 8, "opacity": 0.75, "line": {"color": t.surface, "width": 2}},
+                customdata=np.stack([s["task_id"], s["step"]], axis=1) if len(s) else None,
+                hovertemplate="%{customdata[0]}, call %{customdata[1]}<br>planned %{x:,}<br>provider %{y:,}"
+                "<extra>" + MODE_LABEL[mode] + "</extra>",
+            )
+        )
+    fig.add_shape(
+        type="line",
+        x0=0,
+        x1=top,
+        y0=1024,
+        y1=1024,
+        line={"color": t.axis, "width": 1},
+    )
+    fig.add_annotation(
+        x=0,
+        y=1024,
+        xanchor="left",
+        yanchor="bottom",
+        text="1,024-token cache minimum",
+        showarrow=False,
+        font={"color": t.ink2, "size": 11},
+    )
+    low = float(min(df["planned_input_tokens"].min(), df["input_tokens"].min())) if len(df) else 1.0
+    if low > 0 and top / low > 8:  # baseline at 250 tools is ~30x TokenOS: log axes keep both readable
+        rng = [np.log10(low * 0.8), np.log10(top)]
+        fig.data[0].update(x=[low * 0.8, top], y=[low * 0.8, top])
+        fig.layout.shapes[0].update(x0=low * 0.8)
+        fig.layout.annotations[0].update(x=np.log10(low * 0.8), y=np.log10(1024))  # log axes: log10 coordinates
+        ticks = [v for v in (250, 500, 1000, 2000, 5000, 10_000, 20_000, 50_000) if low * 0.8 <= v <= top]
+        log_axis = {"type": "log", "range": rng, "tickvals": ticks, "ticktext": [f"{v:,}" for v in ticks]}
+        fig.update_xaxes(title="Planned input tokens (log scale)", **log_axis)
+        fig.update_yaxes(title="Provider-counted input tokens (log scale)", **log_axis)
+    else:
+        fig.update_xaxes(title="Planned input tokens", range=[0, top], rangemode="tozero")
+        fig.update_yaxes(title="Provider-counted input tokens", range=[0, top], rangemode="tozero")
+    return _layout(
+        fig,
+        t,
+        "Token estimates against the provider's count",
+        "One point per LLM call · on the dashed line, cache decisions are made in real tokens",
+        height=460,
+    )
+
+
 def fig_run_steps(usage: pd.DataFrame, t: Theme) -> go.Figure:
-    """One run: planned input per step by component, with provider-reported cached tokens as a line."""
+    """One run: planned input per call by component, with provider input and cached tokens as lines."""
+    usage = calls_frame(usage)
     parts = ["system", "tool_schema", "task", "trajectory"]
     names = {"system": "System prompt", "tool_schema": "Tool definitions", "task": "Task", "trajectory": "History"}
     # The parts are ordered by position in the prompt, so one ordinal blue ramp (not new hues) encodes them.
@@ -582,13 +704,40 @@ def fig_run_steps(usage: pd.DataFrame, t: Theme) -> go.Figure:
         fig.add_trace(
             go.Bar(
                 x=steps,
-                y=usage["breakdown"].map(lambda b, p=p: (b or {}).get(p, 0)),
+                y=usage[f"planned_{p}"],
                 name=names[p],
                 marker={"color": c, "line": {"color": t.surface, "width": 2}},
                 hovertemplate="step %{x}: %{y:,} tokens<extra>" + names[p] + "</extra>",
             )
         )
+    fig.add_trace(
+        go.Scatter(
+            x=steps,
+            y=usage["input_tokens"],
+            name="Provider input",
+            mode="lines+markers",
+            line={"color": t.ink, "width": 2},
+            marker={"size": 8, "color": t.ink, "line": {"color": t.surface, "width": 2}},
+            hovertemplate="step %{x}: %{y:,} tokens<extra>Provider input</extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=steps,
+            y=usage["cached_input_tokens"],
+            name="Provider cached",
+            mode="lines+markers",
+            line={"color": t.ink2, "width": 2, "dash": "dash"},
+            marker={"size": 8, "color": t.ink2, "symbol": "diamond", "line": {"color": t.surface, "width": 2}},
+            hovertemplate="step %{x}: %{y:,} cached<extra>Provider cached</extra>",
+        )
+    )
     fig.update_layout(barmode="stack", bargap=0.35)
     fig.update_xaxes(title="LLM call", type="category")
-    fig.update_yaxes(title="Planned input tokens", rangemode="tozero")
-    return _layout(fig, t, "Input per call, by component", "Calibrated plan; the table below has provider usage")
+    fig.update_yaxes(title="Input tokens", rangemode="tozero")
+    return _layout(
+        fig,
+        t,
+        "Input per call: plan by component, and what the provider counted",
+        "Bars are the planned prompt · lines are provider input and the cached part",
+    )

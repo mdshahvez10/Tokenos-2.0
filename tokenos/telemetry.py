@@ -1,6 +1,6 @@
 """OpenTelemetry tracing: one span per run, LLM call, tool call and controller decision.
 
-TODO(v0.6): OTLP exporter and Prometheus metrics.
+TODO(future work): OTLP exporter and Prometheus metrics.
 """
 
 from __future__ import annotations

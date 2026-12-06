@@ -2,7 +2,8 @@
 
 Every LLM call stores the planned tokens per prompt part (`breakdown`) and the
 tokens the provider actually counted. For one model, a least-squares fit over
-recent calls gives multipliers on the static factors in `tokenos.tokens`:
+recent calls *made by the current controller* gives multipliers on the static factors in
+`tokenos.tokens` (older calls were planned with other factors and would skew the fit):
 
     actual - (system + task)  ~=  schema_mult * planned_schema + trajectory_mult * planned_trajectory
 
@@ -16,9 +17,13 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from tokenos import CONTROLLER_VERSION
+
 MIN_ROWS = 12
 WINDOW = 400
-CLAMP = (0.5, 2.0)
+# The static factors are already measured on Luna, so a correction should be small. A fit outside
+# this band means mixed or bad data, and is ignored rather than trusted.
+CLAMP = (0.8, 1.25)
 _TTL_S = 60.0
 _cache: dict[str, tuple[float, Calibration]] = {}
 
@@ -69,7 +74,7 @@ def learn(store, model: str) -> Calibration:  # noqa: ANN001
     if hit and time.monotonic() - hit[0] < _TTL_S:
         return hit[1]
     rows = []
-    for u in store.recent_usage(model, WINDOW):
+    for u in store.recent_usage(model, WINDOW, controller_version=CONTROLLER_VERSION):
         b = u.get("breakdown") or {}
         if u.get("retry") or not u.get("input_tokens") or "tool_schema" not in b:
             continue

@@ -8,16 +8,19 @@ The v0.1 Luna run showed what this means for a lean agent: prompts of 735-978 to
 never reached the threshold, 62% of runs got no caching at all, and TokenOS used 42%
 fewer tokens yet cost 19% more than the full-context baseline.
 
-So for each run the planner prices two layouts with the same pricing table the
+So for each run the planner prices three layouts with the same pricing table the
 ledger bills with:
 
   lean : the tools retrieval chose.
   fill : the same tools, then the next-best-ranked tools appended until the first
          prompt reaches the threshold plus a safety margin. Later calls then reuse
          the whole previous prompt from the cache.
+  core : a shared opening (system prompt + the most-often-selected tools, in a fixed
+         order) that is identical for every run, followed by this task's tools. Other
+         runs keep that opening warm, so even the first call of a run is cached.
 
-It picks the cheaper one. The extra tools are the next candidates retrieval would
-have chosen anyway, so filling also raises the chance the model has the tool it needs.
+It picks the cheapest. Extra tools are candidates retrieval ranks highly anyway, so
+padding also raises the chance the model has the tool it needs.
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ from tokenos.pricing import PRICES
 
 CACHE_MIN_TOKENS = 1024  # OpenAI prompt caching minimum; the mock simulates the same rule
 SAFETY_MARGIN = 128  # real tokens; luna-check showed a 64-token margin is too thin once estimates drift
-DEFAULT_GROWTH = 130  # real tokens of history added per call (luna-check: 105-180); TODO(v0.4): learn per intent
+DEFAULT_GROWTH = 130  # real tokens of history added per call (luna-check: 105-180); TODO(future work): learn per intent
 DEFAULT_CALLS = {"DIRECT": 1, "TOOL_LIGHT": 4, "MULTI_STEP": 5}
 CACHE_TARGET = CACHE_MIN_TOKENS + SAFETY_MARGIN
 

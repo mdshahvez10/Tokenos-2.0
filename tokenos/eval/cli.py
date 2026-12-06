@@ -5,9 +5,15 @@
 
 Writes, under results/<label>/:
   runs.csv     one row per run, with billed cost split into uncached input, cached input and output
+  calls.csv    one row per LLM call: planned tokens per prompt part against the provider's counts
+               (needs the database; skipped with --no-store)
   summary.csv  one row per (catalog_size, mode): success, tokens/success, cost/success and its parts,
                cache-hit ratio, latency, tool recall, and a paired comparison with the baseline
                (bootstrap 95% CI over tasks for the cost change, and McNemar's exact test for success)
+  report.html  the dashboard's charts in one file
+
+The run stops early when MAX_CONSECUTIVE_ERRORS runs in a row end with an error (for example a
+rejected API key), and prints the error, instead of spending an hour producing zero results.
 """
 
 from __future__ import annotations
@@ -16,8 +22,6 @@ import argparse
 import asyncio
 import csv
 import logging
-import math
-import random
 import statistics
 import sys
 from collections import defaultdict
@@ -26,6 +30,7 @@ from pathlib import Path
 
 from tokenos.agent.runner import execute_run
 from tokenos.envs.tasks import TASKS
+from tokenos.eval.stats import mcnemar_exact, paired_cost_change
 from tokenos.models import BudgetConfig, RunRequest, RunResult
 from tokenos.pricing import PRICES
 from tokenos.storage.db import Store
@@ -58,8 +63,38 @@ RUN_FIELDS = [
     "billed_cost_usd",
     "latency_ms",
     "eval_reason",
+    "error",
     "run_id",
 ]
+CALL_FIELDS = [
+    "label",
+    "catalog_size",
+    "repeat",
+    "task_id",
+    "mode",
+    "run_id",
+    "step",
+    "retry",
+    "effort",
+    "planned_system",
+    "planned_tool_schema",
+    "planned_task",
+    "planned_trajectory",
+    "planned_input_tokens",
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "billed_cost_usd",
+    "latency_ms",
+]
+MAX_CONSECUTIVE_ERRORS = 5
+
+
+class EvalAborted(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
 
 
 def cost_parts(r: RunResult) -> tuple[float, float, float]:
@@ -102,33 +137,31 @@ def summarize(rows: list[RunResult]) -> dict:
     }
 
 
-def paired_vs_baseline(base: list[RunResult], other: list[RunResult], iters: int = 2000, seed: int = 0) -> dict:
-    """Pair runs by (task, repeat). Bootstrap the relative change in total cost; McNemar for success."""
+def paired_vs_baseline(base: list[RunResult], other: list[RunResult]) -> dict:
+    """Pair runs by (task, repeat): cost change with a task-level bootstrap CI, McNemar for success."""
     b = {(r.task_id, r.repeat): r for r in base}
     pairs = [(b[k], r) for r in other if (k := (r.task_id, r.repeat)) in b]
     if not pairs:
         return {}
-    rng = random.Random(seed)
-
-    def rel(sample: list[tuple[RunResult, RunResult]]) -> float:
-        cb = sum(x.billed_cost_usd for x, _ in sample)
-        return sum(y.billed_cost_usd for _, y in sample) / cb - 1 if cb else 0.0
-
-    boots = sorted(rel([pairs[rng.randrange(len(pairs))] for _ in pairs]) for _ in range(iters))
+    per_task: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
+    for x, y in pairs:
+        per_task[x.task_id][0] += x.billed_cost_usd
+        per_task[x.task_id][1] += y.billed_cost_usd
     only_base = sum(1 for x, y in pairs if x.success and not y.success)
     only_other = sum(1 for x, y in pairs if y.success and not x.success)
-    n = only_base + only_other
-    # Exact two-sided McNemar (binomial) p-value.
-    p = min(1.0, 2 * sum(math.comb(n, k) for k in range(min(only_base, only_other) + 1)) / 2**n) if n else 1.0
-    return {
+    out = {
         "paired_runs": len(pairs),
-        "cost_change_vs_baseline": round(rel(pairs), 4),
-        "cost_change_ci95_low": round(boots[int(0.025 * iters)], 4),
-        "cost_change_ci95_high": round(boots[int(0.975 * iters) - 1], 4),
         "success_only_baseline": only_base,
         "success_only_this": only_other,
-        "mcnemar_p": round(p, 4),
+        "mcnemar_p": round(mcnemar_exact(only_base, only_other), 4),
     }
+    tasks = sorted(per_task)  # same order as the dashboard's groupby, so the bootstrap draws the same samples
+    change = paired_cost_change([per_task[t][0] for t in tasks], [per_task[t][1] for t in tasks])
+    if change is not None:
+        out["cost_change_vs_baseline"], out["cost_change_ci95_low"], out["cost_change_ci95_high"] = (
+            round(v, 4) for v in change
+        )
+    return out
 
 
 async def run_eval(
@@ -141,9 +174,11 @@ async def run_eval(
     store: Store | None,
     label: str,
     progress: bool = True,
+    results: dict[tuple[int, str], list[RunResult]] | None = None,
 ) -> dict[tuple[int, str], list[RunResult]]:
-    results: dict[tuple[int, str], list[RunResult]] = defaultdict(list)
-    total, done = len(sizes) * repeats * len(task_ids) * len(modes), 0
+    """Run every combination; results are collected into `results` as they finish (kept if aborted)."""
+    results = results if results is not None else defaultdict(list)
+    total, done, streak = len(sizes) * repeats * len(task_ids) * len(modes), 0, 0
     for size in sizes:
         for rep in range(repeats):
             for tid in task_ids:
@@ -156,9 +191,47 @@ async def run_eval(
                     r.repeat = rep
                     results[(size, mode)].append(r)
                     done += 1
+                    streak = streak + 1 if r.status == "error" else 0
+                    if streak >= MAX_CONSECUTIVE_ERRORS:
+                        raise EvalAborted(f"{streak} runs in a row ended with an error; the last was: {r.error}")
                     if progress and (done % 25 == 0 or done == total):
                         print(f"  {done}/{total} runs", file=sys.stderr, flush=True)
     return results
+
+
+def write_calls(path: Path, results: dict[tuple[int, str], list[RunResult]], store: Store, label: str) -> None:
+    """Per-call usage of every run (from the database) as a CSV next to runs.csv."""
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=CALL_FIELDS)
+        w.writeheader()
+        for (size, _), rows in results.items():
+            for r in rows:
+                for u in store.get_usage(r.run_id):
+                    b = u.get("breakdown") or {}
+                    w.writerow(
+                        {
+                            "label": label,
+                            "catalog_size": size,
+                            "repeat": r.repeat,
+                            "task_id": r.task_id,
+                            "mode": r.mode,
+                            "run_id": r.run_id,
+                            "step": u["step"],
+                            "retry": int(bool(u.get("retry"))),
+                            "effort": u.get("effort"),
+                            "planned_system": b.get("system", 0),
+                            "planned_tool_schema": b.get("tool_schema", 0),
+                            "planned_task": b.get("task", 0),
+                            "planned_trajectory": b.get("trajectory", 0),
+                            "planned_input_tokens": u.get("planned_input_tokens"),
+                            "input_tokens": u.get("input_tokens"),
+                            "cached_input_tokens": u.get("cached_input_tokens"),
+                            "output_tokens": u.get("output_tokens"),
+                            "reasoning_tokens": u.get("reasoning_tokens"),
+                            "billed_cost_usd": round(u.get("billed_cost_usd") or 0.0, 8),
+                            "latency_ms": round(u.get("latency_ms") or 0.0, 1),
+                        }
+                    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -189,7 +262,14 @@ def main(argv: list[str] | None = None) -> int:
     task_ids = [t.task_id for t in TASKS.values() if not intents or t.intent in intents][: a.n]
     budget = BudgetConfig(per_call_cap=a.per_call_cap, per_task_budget=a.per_task_budget)
     store = None if a.no_store else Store()
-    results = asyncio.run(run_eval(task_ids, modes, a.model, a.repeats, budget, sizes, store, label))
+    results: dict[tuple[int, str], list[RunResult]] = defaultdict(list)
+    aborted = ""
+    try:
+        asyncio.run(run_eval(task_ids, modes, a.model, a.repeats, budget, sizes, store, label, results=results))
+    except EvalAborted as exc:
+        aborted = exc.message
+        print(f"\nABORTED: {aborted}", file=sys.stderr)
+        print("  Check TOKENOS_OPENAI_API_KEY in .env (then `docker compose up -d`) and try again.", file=sys.stderr)
 
     out = Path(a.out) / label
     out.mkdir(parents=True, exist_ok=True)
@@ -228,15 +308,20 @@ def main(argv: list[str] | None = None) -> int:
                         "billed_cost_usd": round(r.billed_cost_usd, 8),
                         "latency_ms": round(r.latency_ms, 1),
                         "eval_reason": r.eval_reason,
+                        "error": r.error or "",
                         "run_id": r.run_id,
                     }
                 )
+    if store is not None:
+        write_calls(out / "calls.csv", results, store, label)
 
     summary_rows = []
     for size in sizes:
         base = results.get((size, "baseline"), [])
         for mode in modes:
-            rows = results[(size, mode)]
+            rows = results.get((size, mode), [])
+            if not rows:
+                continue
             row = {"catalog_size": size, "mode": mode, **summarize(rows)}
             if mode != "baseline" and base:
                 row.update(paired_vs_baseline(base, rows))
@@ -248,6 +333,9 @@ def main(argv: list[str] | None = None) -> int:
         w.writerows(summary_rows)
 
     print(f"\nTokenOS eval {label}  model={a.model}  tasks={len(task_ids)}  repeats={a.repeats}  sizes={sizes}")
+    errors = [r for rows in results.values() for r in rows if r.status == "error"]
+    if errors:
+        print(f"  WARNING: {len(errors)} run(s) ended with an error, e.g. {errors[-1].error}")
     for row in summary_rows:
         cps = row["cost_per_success_usd"]
         change = row.get("cost_change_vs_baseline")
@@ -269,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - a report problem must not fail the evaluation
         print(f"  wrote {out / 'runs.csv'} and {out / 'summary.csv'} (report skipped: {exc})")
 
+    if aborted:
+        return 2
     if a.assert_smoke and "baseline" in modes and "tokenos" in modes:
         ok = True
         for size in sizes:
