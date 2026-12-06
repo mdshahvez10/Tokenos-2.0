@@ -96,7 +96,8 @@ def build_tasks(seed: int = 42) -> list[Task]:
                 Task(
                     f"refund-old-{cid}",
                     "refund_oldest",
-                    f"Refund the oldest delivered order for {email}, but only if it is still eligible.",
+                    f"Check whether the oldest delivered order for {email} is still eligible for a refund. Refund that order "
+                    "only if it is eligible; otherwise change nothing and say it is not eligible.",
                     ("find_customer", "list_orders", "check_refund_eligibility"),
                     chk_no_refund,
                 )

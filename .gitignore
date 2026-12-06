@@ -7,6 +7,7 @@ __pycache__/
 results/eval-*/
 results/ci-smoke/
 results/v0.2-mock-sweep/
+results/v0.2.2-mock-sweep/
 build/
 .pytest_cache/
 .ruff_cache/

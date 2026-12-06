@@ -132,10 +132,10 @@ class ToolRegistry:
 
     # ------------------------------------------------------------ measuring
     def _measure(self, t: ToolSpec) -> ToolSpec:
-        return t.model_copy(update={"schema_tokens": count_json(tool_wire_format(t), self.model)})
+        return t.model_copy(update={"schema_tokens": count_json(tool_wire_format(t), self.model, "tool_schema")})
 
     def schema_tokens(self, t: ToolSpec, level: str) -> int:
-        return count_json(tool_wire_format(render(t, level)), self.model)
+        return count_json(tool_wire_format(render(t, level)), self.model, "tool_schema")
 
     @staticmethod
     def _doc_terms(t: ToolSpec) -> list[str]:

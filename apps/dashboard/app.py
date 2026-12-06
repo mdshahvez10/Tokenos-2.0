@@ -233,16 +233,15 @@ with tab_cache:
             show(fig_tools(summary, theme))
         else:
             st.info("This evaluation predates tool-count logging (v0.1).")
-    if "fill_share" in summary and (summary["mode"] == "tokenos").any():
-        tok = summary[summary["mode"] == "tokenos"][["catalog_size", "fill_share", "distractor_calls"]]
+    if (summary["mode"] == "tokenos").any():
+        tok = summary[summary["mode"] == "tokenos"][["catalog_size", "core_share", "fill_share", "distractor_calls"]]
         st.dataframe(
             tok,
             hide_index=True,
             column_config={
                 "catalog_size": "Tools",
-                "fill_share": st.column_config.NumberColumn(
-                    "Runs where the planner filled the cache prefix", format="percent"
-                ),
+                "core_share": st.column_config.NumberColumn("Runs using the shared cache core", format="percent"),
+                "fill_share": st.column_config.NumberColumn("Runs padded to the cache threshold", format="percent"),
                 "distractor_calls": "Distractor tool calls",
             },
         )

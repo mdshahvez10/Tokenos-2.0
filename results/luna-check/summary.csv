@@ -1,0 +1,3 @@
+catalog_size,mode,runs,successes,success_rate,total_tokens,tokens_per_success,cost_usd,cost_per_success_usd,uncached_input_cost_per_success_usd,cached_input_cost_per_success_usd,output_cost_per_success_usd,cache_hit_ratio,latency_p50_ms,latency_p95_ms,mean_tool_recall,mean_tools_exposed,distractor_calls,fill_share,paired_runs,cost_change_vs_baseline,cost_change_ci95_low,cost_change_ci95_high,success_only_baseline,success_only_this,mcnemar_p
+25,baseline,3,3,1.0,28967,9655.7,0.001942,0.00064734,0.0003006,0.00015994,0.0001868,0.8418,7656.2,14243.0,1.0,25.0,0,0.0,,,,,,,
+25,tokenos,3,2,0.6667,17338,8669.0,0.002743,0.00137145,0.0010139,6.715e-05,0.0002904,0.3984,7662.8,8414.8,1.0,14.3,0,1.0,3,0.4124,-0.0093,0.9057,1,0,1.0

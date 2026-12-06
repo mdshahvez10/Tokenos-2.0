@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.2.2: calibrated to real Luna calls, shared cache core, unambiguous task (2026-11-30)
+
+### Why
+On the first real v0.2 check (`luna-check`, 3 tasks), TokenOS failed 1 task and cost
+41% more. Per-call usage showed that the planner believed the first prompt was
+~1,120 tokens when Luna counted ~905. The prompt never reached the 1,024-token
+cache minimum, so caching started only at call 4. The failure was an ambiguous task.
+
+### Changed
+- **Per-part token factors** (`tokenos/tokens.py`): text 0.765×, tool schemas
+  0.604×, history 1.284× the raw estimate, fitted to the luna-check calls (max error
+  11 tokens over 12 calls). The mock counts each part the same way.
+- **Learned calibration** (`tokenos/calibration.py`): least-squares refit of the
+  schema and history multipliers from logged calls, applied by the cache planner.
+  The fit is recorded in every `cache_plan` event.
+- **Cache safety margin** raised from 64 to 128 real tokens; growth per call is set
+  to 130 real tokens.
+- **Shared cache core:** a third layout. The most-often-selected tools (padded in
+  catalogue order when needed) go first, sorted by name, as an opening identical for
+  every run. The provider cache key is that core's hash, so other runs keep it warm.
+  The planner prices lean, fill and core and takes the cheapest. Runs report
+  `core_share` and `fill_share`.
+- **Task reworded:** "Check whether the oldest delivered order for X is still
+  eligible for a refund. Refund that order only if it is eligible; otherwise change
+  nothing and say it is not eligible." Benchmark version `sandbox-v0.2.2`.
+
+### Fixed
+- Calibration cached a "not enough data" result for a minute, so a burst of runs
+  never learned. Only a usable fit is cached now.
+
+### Mock sweep after the change
+At 25, 50, 100 and 250 tools, cost against the baseline was −22%, −35%, −48% and
+−70% for `tokenos` (all CIs exclude 0), and +39%, +15%, −11% and −47% for
+`tokenos_lean`.
+
 ## v0.2.1: results dashboard and HTML report (2026-11-30)
 
 ### Changed

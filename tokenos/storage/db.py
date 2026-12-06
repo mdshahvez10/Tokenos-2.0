@@ -267,6 +267,34 @@ class Store:
             row = c.execute(select(runs).where(runs.c.run_id == run_id)).mappings().first()
         return dict(row) if row else None
 
+    def popular_tools(self, window: int = 300, min_runs: int = 10) -> dict[str, int]:
+        """How often retrieval chose each tool over recent TokenOS runs (feeds the shared cache core)."""
+        with self.engine.connect() as c:
+            rows = c.execute(
+                select(run_events.c.payload)
+                .where(run_events.c.type == "tool_selection")
+                .order_by(run_events.c.id.desc())
+                .limit(window)
+            ).all()
+        if len(rows) < min_runs:
+            return {}
+        counts: dict[str, int] = {}
+        for (payload,) in rows:
+            for name in (payload or {}).get("exposed", []):
+                counts[name] = counts.get(name, 0) + 1
+        return counts
+
+    def recent_usage(self, model: str, limit: int = 400) -> list[dict]:
+        """The most recent LLM calls for one model, newest first (feeds tokenos.calibration)."""
+        with self.engine.connect() as c:
+            rows = c.execute(
+                select(usage_events)
+                .where(usage_events.c.model == model)
+                .order_by(usage_events.c.id.desc())
+                .limit(limit)
+            )
+            return [dict(r) for r in rows.mappings()]
+
     def get_usage(self, run_id: str) -> list[dict]:
         with self.engine.connect() as c:
             rows = c.execute(select(usage_events).where(usage_events.c.run_id == run_id).order_by(usage_events.c.id))

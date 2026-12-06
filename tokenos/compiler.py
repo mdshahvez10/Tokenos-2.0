@@ -26,8 +26,8 @@ SYSTEM_PROMPT = (
 
 def message_tokens(m: Message, model: str | None = None) -> int:
     if m.kind == "tool_call" and m.tool_call:
-        return count_json({"name": m.tool_call.name, "arguments": m.tool_call.arguments}, model) + 4
-    return count_text(m.content, model) + 4
+        return count_json({"name": m.tool_call.name, "arguments": m.tool_call.arguments}, model, "trajectory") + 4
+    return count_text(m.content, model, "trajectory") + 4
 
 
 def stable_prefix_hash(tools: list[ToolSpec]) -> str:
@@ -36,8 +36,13 @@ def stable_prefix_hash(tools: list[ToolSpec]) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
+def first_prompt_parts(task: str, tools: list[ToolSpec], model: str | None) -> tuple[int, int]:
+    """(text tokens, tool-schema tokens) of the first request, before any history."""
+    return count_text(SYSTEM_PROMPT, model) + count_text(task, model) + 4, sum(t.schema_tokens for t in tools)
+
+
 def first_prompt_tokens(task: str, tools: list[ToolSpec], model: str | None) -> int:
-    return count_text(SYSTEM_PROMPT, model) + sum(t.schema_tokens for t in tools) + count_text(task, model) + 4
+    return sum(first_prompt_parts(task, tools, model))
 
 
 @dataclass

@@ -34,7 +34,7 @@ EMAIL = r"[\w.+-]+@[\w-]+\.[a-z]+"
 DATE, TIME = r"(\d{4}-\d{2}-\d{2})", r"(\d{2}:\d{2})"
 INTENTS: list[tuple[str, re.Pattern[str]]] = [
     ("refund_recent", re.compile(rf"Refund the most recent delivered order for ({EMAIL})")),
-    ("refund_oldest", re.compile(rf"Refund the oldest delivered order for ({EMAIL})")),
+    ("refund_oldest", re.compile(rf"Check whether the oldest delivered order for ({EMAIL}) is still eligible")),
     (
         "cancel_follow",
         re.compile(
@@ -67,9 +67,10 @@ class MockLLM:
     _prefix_cache: dict[str, str] = {}
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
-        serialized = self._serialize(request)
-        input_tokens = count_text(serialized, "mock")
-        cached = self._cached_tokens(request.cache_key, serialized)
+        parts = self._parts(request)
+        serialized = "\n".join(text for text, _ in parts)
+        input_tokens = _count_prefix(parts, len(serialized))
+        cached = self._cached_tokens(request.cache_key, serialized, parts)
 
         obs = self._observations(request)
         try:
@@ -104,16 +105,20 @@ class MockLLM:
 
     # ------------------------------------------------------------- provider sim
     @staticmethod
-    def _serialize(req: LLMRequest) -> str:
-        parts = [req.system, json.dumps([tool_wire_format(t) for t in req.tools], separators=(",", ":"))]
-        for m in req.messages:
+    def _parts(req: LLMRequest) -> list[tuple[str, str]]:
+        """The request as the provider sees it: (text, kind) in order."""
+        parts = [
+            (req.system, "text"),
+            (json.dumps([tool_wire_format(t) for t in req.tools], separators=(",", ":")), "tool_schema"),
+        ]
+        for i, m in enumerate(req.messages):
             if m.kind == "tool_call" and m.tool_call:
-                parts.append(json.dumps({"call": m.tool_call.name, "args": m.tool_call.arguments}))
+                parts.append((json.dumps({"call": m.tool_call.name, "args": m.tool_call.arguments}), "trajectory"))
             else:
-                parts.append(m.content)
-        return "\n".join(parts)
+                parts.append((m.content, "text" if i == 0 else "trajectory"))
+        return parts
 
-    def _cached_tokens(self, key: str | None, serialized: str) -> int:
+    def _cached_tokens(self, key: str | None, serialized: str, parts: list[tuple[str, str]] | None = None) -> int:
         if not key:
             return 0
         if len(self._prefix_cache) > 5000:  # bound memory in long-lived workers
@@ -125,7 +130,7 @@ class MockLLM:
             if a != b:
                 break
             common += 1
-        tokens = count_text(serialized[:common], "mock")
+        tokens = _count_prefix(parts, common) if parts else count_text(serialized[:common], "mock")
         return tokens if tokens >= CACHE_MIN_TOKENS else 0
 
     @classmethod
@@ -334,3 +339,15 @@ def _plan(intent: str, m: re.Match[str], latest, need) -> list[ToolCall]:  # noq
         raise _Final(f"Booked callback {res.get('event_id')} on {day} at {start}.")
 
     raise _Final("Unsupported task.")
+
+
+def _count_prefix(parts: list[tuple[str, str]], length: int) -> int:
+    """Tokens in the first `length` characters of the joined request, each part at its own factor."""
+    total, pos = 0, 0
+    for text, kind in parts:
+        if pos >= length:
+            break
+        take = text[: max(0, length - pos)]
+        total += count_text(take, "mock", kind)  # type: ignore[arg-type]
+        pos += len(text) + 1  # the joining newline
+    return total

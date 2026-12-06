@@ -337,3 +337,79 @@ def test_openai_body_and_parse_roundtrip(reg25):
         }
     )
     assert resp.tool_calls[0].arguments == {"customer_id": "C101"} and resp.usage.cached_input_tokens == 1024
+
+
+# ---------------------------------------------------------------- calibration (v0.2.2)
+LUNA_CHECK = [  # (system+task, tool schema, history) planned with v0.2 factors, and Luna's real input tokens
+    (80, 1053, 0, 909),
+    (80, 1053, 63, 1014),
+    (80, 1053, 239, 1303),
+    (80, 1053, 272, 1362),
+    (91, 1020, 0, 900),
+    (91, 1020, 65, 1009),
+    (91, 1020, 241, 1300),
+    (91, 1020, 281, 1377),
+    (91, 1020, 334, 1468),
+    (90, 1029, 0, 907),
+    (90, 1029, 65, 1013),
+    (90, 1029, 241, 1301),
+]
+
+
+def test_calibration_fit_recovers_the_luna_check_factors():
+    from tokenos.calibration import fit
+
+    cal = fit(LUNA_CHECK)
+    assert cal.schema == pytest.approx(0.79, abs=0.01) and cal.trajectory == pytest.approx(1.68, abs=0.02)
+    assert cal.max_abs_error < 12
+
+
+def test_calibration_needs_enough_rows_and_sane_values():
+    from tokenos.calibration import fit
+
+    assert fit(LUNA_CHECK[:5]).schema == 1.0
+    assert fit([(0, 100, 10, 1000)] * 20).rows == 20  # degenerate (no variation): falls back to 1.0
+    assert fit([(0, 100, 10, 1000)] * 20).schema == 1.0
+
+
+def test_component_factors_match_luna_on_the_first_call():
+    # cancel-C101, call 1: 80 text tokens + 1,053 planned-v0.2 schema tokens -> Luna counted 909.
+    from tokenos.tokens import factor
+
+    v02_schema_factor = 0.765
+    real_schema = 1053 / v02_schema_factor * factor("gpt-5.6-luna", "tool_schema")
+    assert abs(80 + real_schema - 909) < 15
+
+
+def test_planner_fills_in_real_tokens_with_learned_multiplier():
+    cands = [_cand(f"t{i}", 100) for i in range(8)]
+    plan = plan_cache(
+        first_prompt=900, candidates=cands, expected_calls=4, model="gpt-5.6-luna", per_call_cap=6000, schema_mult=0.8
+    )
+    assert plan.strategy == "fill" and plan.first_prompt_fill >= CACHE_MIN_TOKENS + 128
+    assert len(plan.fill_tools) == 4  # 4 x 80 real tokens takes 900 past 1,152
+
+
+def test_refund_if_eligible_task_has_one_reading():
+    p = TASKS["refund-old-C101"].prompt
+    assert p.startswith("Check whether the oldest delivered order") and "otherwise change nothing" in p
+
+
+def test_learn_reads_logged_calls(tmp_path):
+    from tokenos.calibration import clear_cache, learn
+    from tokenos.storage.db import Store, get_engine
+
+    store = Store(get_engine(f"sqlite:///{tmp_path}/cal.db"))
+    run_id = store.create_run(task_id="cancel-C101", mode="tokenos", model="gpt-5.6-luna", budget={})
+    for i, (txt, sch, traj, actual) in enumerate(LUNA_CHECK):
+        store.add_usage(
+            run_id,
+            step=i + 1,
+            retry=False,
+            model="gpt-5.6-luna",
+            input_tokens=actual,
+            breakdown={"system": txt, "task": 0, "tool_schema": sch, "trajectory": traj},
+        )
+    clear_cache()
+    cal = learn(store, "gpt-5.6-luna")
+    assert cal.rows == 12 and cal.schema == pytest.approx(0.79, abs=0.01)

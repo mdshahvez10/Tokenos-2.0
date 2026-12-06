@@ -51,7 +51,7 @@ def test_run_is_persisted_with_config_and_cache_plan():
     r = asyncio.run(execute_run(RunRequest(task_id="refund-C101", mode="tokenos", catalog_size=50), store=store))
     row = store.get_run(r.run_id)
     assert row["status"] == "completed" and row["success"] is True and row["catalog_size"] == 50
-    assert row["config"]["cache_key_strategy"] == "prefix" and row["cache_strategy"] in ("lean", "fill")
+    assert row["config"]["cache_key_strategy"] == "prefix" and row["cache_strategy"] in ("lean", "fill", "core")
     types = {e["type"] for e in store.get_events(r.run_id)}
     assert {"allocation", "tool_selection", "cache_plan", "tool_call"} <= types
     usage = store.get_usage(r.run_id)
@@ -135,3 +135,21 @@ def test_eval_cli_sweep_writes_paired_summary(tmp_path):
     r0 = runs[0]
     parts = float(r0["cost_uncached_usd"]) + float(r0["cost_cached_usd"]) + float(r0["cost_output_usd"])
     assert abs(parts - float(r0["billed_cost_usd"])) < 1e-6
+
+
+def test_shared_core_forms_from_history_and_is_reused_across_runs(tmp_path):
+    from tokenos.calibration import clear_cache
+    from tokenos.storage.db import get_engine
+
+    store = Store(get_engine(f"sqlite:///{tmp_path}/core.db"))
+    MockLLM.reset_cache()
+    clear_cache()
+    tasks = [t for t in TASKS if t.startswith(("cancel-C", "coupon-C", "refund-C"))]
+    results = [asyncio.run(execute_run(RunRequest(task_id=t, mode="tokenos"), store=store)) for t in tasks[:14]]
+    assert all(r.success for r in results)
+    assert results[0].cache_strategy != "core"  # cold start: no history yet
+    core_runs = [r for r in results if r.cache_strategy == "core"]
+    assert len(core_runs) >= 2
+    # Later core runs share the cached opening, so even their first call is cached.
+    first_call = store.get_usage(core_runs[-1].run_id)[0]
+    assert first_call["cached_input_tokens"] >= 1024

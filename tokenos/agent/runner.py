@@ -14,9 +14,10 @@ import time
 import uuid
 
 from tokenos import BENCHMARK_VERSION, CONTROLLER_VERSION
-from tokenos.cache import DEFAULT_CALLS, plan_cache
+from tokenos.cache import CACHE_TARGET, DEFAULT_CALLS, plan_cache
+from tokenos.calibration import Calibration, learn
 from tokenos.compaction import compact_result
-from tokenos.compiler import PromptCompiler, first_prompt_tokens, stable_prefix_hash
+from tokenos.compiler import SYSTEM_PROMPT, PromptCompiler, first_prompt_parts, stable_prefix_hash
 from tokenos.config import get_settings, git_commit
 from tokenos.controller import REASONING_RESERVE, BaselineController, HeuristicController
 from tokenos.envs.catalog import CORE_SERVERS, build_servers
@@ -29,6 +30,7 @@ from tokenos.models import Allocation, BudgetConfig, LLMResponse, Message, RunRe
 from tokenos.pricing import billed_cost
 from tokenos.storage.db import Store
 from tokenos.telemetry import get_tracer
+from tokenos.tokens import count_text
 from tokenos.tools.embeddings import get_embedder
 from tokenos.tools.registry import ToolRegistry
 from tokenos.tools.render import render
@@ -58,6 +60,28 @@ class _Recorder:
     def update(self, **fields) -> None:  # noqa: ANN003
         if self.store:
             self.store.update_run(self.run_id, **fields)
+
+
+def shared_core(registry: ToolRegistry, popular: dict[str, int], model: str, schema_mult: float) -> list:
+    """Most-often-selected tools, enough to put system + core past the cache target, in a fixed order.
+
+    If the popular tools are too few, the core is padded with further tools in catalogue order
+    (real tools are listed first), so the shared opening still crosses the threshold.
+    """
+    if not popular:
+        return []
+    size = count_text(SYSTEM_PROMPT, model)
+    core = []
+    ranked = sorted((n for n in popular if n in registry.by_name), key=lambda n: (-popular[n], n))
+    padding = [t.name for t in registry.tools if t.name not in popular]
+    for name in ranked + padding:
+        tool = registry.by_name[name]
+        tokens = registry.schema_tokens(tool, "full")
+        core.append(render(tool, "full").model_copy(update={"schema_tokens": tokens}))
+        size += round(tokens * schema_mult)
+        if size >= CACHE_TARGET:
+            return sorted(core, key=lambda t: t.name)
+    return []
 
 
 def cache_key_for(strategy: str, run_id: str, prefix_hash: str) -> str | None:
@@ -188,6 +212,7 @@ async def execute_run(
                 with tracer.start_as_current_span("controller.allocate"):
                     alloc = controller.allocate(task.prompt, req.budget)
 
+                prefix_tools = None
                 if req.mode == "baseline":
                     tools = list(registry.tools)  # raw MCP schemas, as a naive agent sends them
                     result.cache_strategy = "full"
@@ -217,22 +242,43 @@ async def execute_run(
                         expected = (store.mean_calls(alloc.policy, model) if store else None) or DEFAULT_CALLS.get(
                             alloc.policy, 4
                         )
+                        cal = learn(store, model) if store else Calibration()
+                        text_tokens, schema_tokens = first_prompt_parts(task.prompt, tools, model)
+                        core_opt = None
+                        core = shared_core(registry, store.popular_tools() if store else {}, model, cal.schema)
+                        if core:
+                            names = {t.name for t in core}
+                            combined = core + [t for t in tools if t.name not in names]
+                            shared = count_text(SYSTEM_PROMPT, model) + round(
+                                cal.schema * sum(t.schema_tokens for t in core)
+                            )
+                            first_core = text_tokens + round(cal.schema * sum(t.schema_tokens for t in combined))
+                            if first_core <= alloc.per_call_cap:
+                                core_opt = (core, first_core, shared)
                         cplan = plan_cache(
-                            first_prompt=first_prompt_tokens(task.prompt, tools, model),
+                            first_prompt=cal.real_first_prompt(text_tokens, schema_tokens),
                             candidates=candidates,
                             expected_calls=round(expected),
                             model=model,
                             per_call_cap=alloc.per_call_cap,
+                            schema_mult=cal.schema,
+                            core=core_opt,
                         )
-                        tools += cplan.fill_tools
+                        if cplan.strategy == "core":
+                            names = {t.name for t in cplan.core_tools}
+                            tools = cplan.core_tools + [t for t in tools if t.name not in names]
+                            prefix_tools = cplan.core_tools
+                        else:
+                            tools += cplan.fill_tools
                         result.cache_strategy = cplan.strategy
-                        rec.event(0, "cache_plan", cplan.as_event())
+                        rec.event(0, "cache_plan", {**cplan.as_event(), "calibration": cal.as_event()})
 
                 exposed = {t.name for t in tools}
                 result.policy, result.tools_exposed = alloc.policy, len(tools)
                 result.tool_recall = len(exposed & set(task.gold_tools)) / len(task.gold_tools)
                 side_effects = {t.name: t.side_effect for t in registry.tools}
-                prefix_hash = stable_prefix_hash(tools)
+                # The cache key names the part of the prompt meant to be shared: the core when one is used.
+                prefix_hash = stable_prefix_hash(prefix_tools if prefix_tools is not None else tools)
                 cache_key = cache_key_for(settings.cache_key_strategy, run_id, prefix_hash)
                 rec.event(
                     0,

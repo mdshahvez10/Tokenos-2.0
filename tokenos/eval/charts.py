@@ -129,6 +129,7 @@ def summarize(df: pd.DataFrame, iters: int = 1000) -> pd.DataFrame:
             "tools_exposed": g["tools_exposed"].mean(),
             "distractor_calls": int(g["distractor_calls"].sum()),
             "fill_share": (g["cache_strategy"] == "fill").mean(),
+            "core_share": (g["cache_strategy"] == "core").mean(),
             "latency_p50_s": g["latency_ms"].median() / 1000,
         }
         for comp in COMPONENTS:

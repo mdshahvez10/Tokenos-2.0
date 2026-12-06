@@ -98,6 +98,7 @@ def summarize(rows: list[RunResult]) -> dict:
         "mean_tools_exposed": round(sum(r.tools_exposed for r in rows) / len(rows), 1) if rows else None,
         "distractor_calls": sum(r.distractor_calls for r in rows),
         "fill_share": round(sum(r.cache_strategy == "fill" for r in rows) / len(rows), 3) if rows else 0.0,
+        "core_share": round(sum(r.cache_strategy == "core" for r in rows) / len(rows), 3) if rows else 0.0,
     }
 
 

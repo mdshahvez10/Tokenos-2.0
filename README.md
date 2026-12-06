@@ -28,24 +28,41 @@ prefix only from 1,024 tokens, and TokenOS's prompts averaged 735–978 tokens, 
 of its runs got no caching. Fewer tokens does not mean lower cost. v0.2 is built
 around that result.
 
-## v0.2 results (mock model, harness check only)
+## What the first v0.2 check on Luna taught us (`luna-check`)
+
+Three tasks, one repeat each. Comparing each of the 14 calls' planned tokens with
+Luna's counts showed:
+
+- **The cache rule is exactly as modelled.** A call is cached only when the previous
+  prompt reached 1,024 tokens. TokenOS's first prompts were really 900–909 tokens,
+  not the ~1,120 planned, so caching only started at call 4.
+- **Parts of a request tokenize differently.** Function definitions come out at 0.79×
+  the estimate and JSON history at 1.68×. A per-part fit predicts all 12 comparable
+  calls to within 11 tokens.
+- **Runs share cache.** The baseline's very first call was cached across runs (89%),
+  so a prefix that is identical from run to run is worth having.
+- **One task was ambiguous.** "Refund the oldest order, but only if it is still
+  eligible" was read as "refund the oldest *eligible* order". It is reworded.
+
+## v0.2.2 results (mock model calibrated to those calls; harness check only)
 
 `python -m tokenos.eval.cli --catalog-sizes 25,50,100,250 --modes baseline,tokenos_lean,tokenos`
-gives the following for 67 tasks, one repeat, all modes 67/67 successful. Cost per
-success is in µ$; the change is versus the baseline with a paired-bootstrap 95% CI.
+gives the following for 67 tasks, all 67/67 successful. Cost per success is in µ$;
+the change is versus the baseline with a paired-bootstrap 95% CI.
 
-| Tools | Baseline | `tokenos_lean` (v0.1 behaviour) | `tokenos` (cache-aware) |
+| Tools | Baseline | `tokenos_lean` (v0.1 behaviour) | `tokenos` (cache-aware, shared core) |
 |---|---|---|---|
-| 25 | 544 | 735, +35% [+28, +43] | **492, −9% [−15, −3]** |
-| 50 | 674 | 736, +9% [+4, +15] | **493, −27% [−31, −22]** |
-| 100 | 923 | 758, −18% [−22, −14] | **519, −44% [−47, −41]** |
-| 250 | 1,666 | 759, −54% [−57, −52] | **511, −69% [−71, −67]** |
+| 25 | 562 | 782, +39% [+33, +46] | **437, −22% [−27, −18]** |
+| 50 | 665 | 765, +15% [+9, +20] | **435, −35% [−38, −31]** |
+| 100 | 862 | 765, −11% [−16, −7] | **450, −48% [−51, −45]** |
+| 250 | 1,449 | 772, −47% [−50, −44] | **441, −70% [−72, −67]** |
 
-The mock is calibrated to Luna in three ways: token counts at 0.765× the raw
-estimate, the 1,024-token cache minimum, and parallel lookups. It reproduces the real
-finding: lean TokenOS costs more than the baseline on a small catalogue. **Only a real
-model can confirm the cache-aware numbers.** The mock never calls a distractor, so it
-cannot measure distractor confusion either. The next experiment is below.
+The mock now reproduces Luna's per-part token counts and cache rule. The lean
+layout reproduces the real v0.1 finding (more expensive at small catalogues).
+Cache-aware TokenOS is cheaper at every size because of its **shared core**: the
+tools retrieval chooses most often, in a fixed order, form an opening that every
+run shares, so even the first call of a run is usually cached (89–91% cache hit,
+against 21–23% for lean). **Only a real model run can confirm these numbers.**
 
 ## Architecture
 
@@ -73,8 +90,9 @@ flowchart LR
 | Tool registry | `tokenos/tools/registry.py` | Fuses BM25, dense similarity and tool-name coverage with RRF; suppresses near-duplicates; bundles each tool with read-only tools that produce its required IDs; renders compactly only when over budget |
 | Embeddings | `tokenos/tools/embeddings.py` | `hashing` (offline, deterministic) or `openai` (text-embedding-3-small); vectors cached in the `embeddings` table |
 | Schema rendering | `tokenos/tools/render.py` | `raw` for the baseline; `full` drops JSON-Schema `title` noise; `compact` keeps the first sentence of the description |
-| Cache planner | `tokenos/cache.py` | Prices *lean* against *fill* (append next-best tools until the first prompt passes 1,024 + 64 tokens) and picks the cheaper; expected calls are learned from past runs |
-| Tokens | `tokenos/tokens.py` | Estimates calibrated per model (Luna 0.765×, measured on luna-v0.1) |
+| Cache planner | `tokenos/cache.py` | Prices three layouts in real tokens and picks the cheapest: *lean*; *fill* (pad with the next-best tools past 1,024 + 128); *core* (a shared opening of the most-selected tools in a fixed order, cached across runs). Expected calls are learned from past runs |
+| Tokens | `tokenos/tokens.py` | Estimates calibrated per model *and per prompt part* (Luna: text 0.765×, tool schemas 0.604×, history 1.284× the raw estimate) |
+| Calibration | `tokenos/calibration.py` | Refits those per-part factors from logged calls (planned breakdown against provider counts) |
 | Prompt compiler | `tokenos/compiler.py` | System → tools (append-only) → task → trajectory, for prefix caching; the prefix hash keys the provider cache |
 | Ledger | `tokenos/ledger.py` | Per-task budget; reconciles against provider usage after every call |
 | Run loop | `tokenos/agent/runner.py` | `baseline`, `tokenos_lean`, `tokenos`; truncation guard; counts distractor calls |
@@ -199,11 +217,13 @@ For semantic retrieval on the real run, set `TOKENOS_EMBEDDER=openai`. Embedding
 
 ## Known gaps and UNVERIFIED items
 
-- **UNVERIFIED:** whether OpenAI shares cache across runs with the same
-  `prompt_cache_key`. The `prefix` strategy assumes so; `luna-v0.2` will show it.
+- **Verified (luna-check):** OpenAI shares cache across runs with the same prefix
+  and `prompt_cache_key`.
 - **UNVERIFIED:** the availability of `text-embedding-3-small`. Run
   `pytest tests/test_openai_live.py`.
 - **UNVERIFIED:** whether Terra shares Luna's token factor (0.765).
+- The shared core needs about ten prior TokenOS runs before it forms. Until then the
+  planner uses per-task fill, and `--no-store` runs never form a core.
 - The planner learns expected calls per policy from stored runs. With no history it
   uses defaults (4 for `TOOL_LIGHT`, 5 for `MULTI_STEP`). In the mock, that gave −4%
   at 25 tools instead of −9%.
