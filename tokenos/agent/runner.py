@@ -22,7 +22,7 @@ from tokenos.config import get_settings, git_commit
 from tokenos.controller import REASONING_RESERVE, BaselineController, HeuristicController
 from tokenos.envs.catalog import CORE_SERVERS, build_servers
 from tokenos.envs.sandbox import SandboxState
-from tokenos.envs.tasks import TASKS
+from tokenos.envs.tasks import TASKS, Task
 from tokenos.ledger import Ledger
 from tokenos.llm.base import LLMAdapter, get_llm
 from tokenos.mcp_adapter import MultiServerAdapter
@@ -82,6 +82,19 @@ def shared_core(registry: ToolRegistry, popular: dict[str, int], model: str, sch
         if size >= CACHE_TARGET:
             return sorted(core, key=lambda t: t.name)
     return []
+
+
+def freeform_task(instruction: str) -> Task:
+    """Any instruction for the sandbox tools. There is no checker: success is not judged, only reported."""
+    instruction = " ".join(instruction.split())
+    digest = uuid.uuid5(uuid.NAMESPACE_URL, instruction).hex[:8]
+    return Task(
+        task_id=f"custom-{digest}",
+        intent="custom",
+        prompt=instruction,
+        gold_tools=(),
+        check=lambda before, after, text: (True, "free-form task: not checked"),
+    )
 
 
 def cache_key_for(strategy: str, run_id: str, prefix_hash: str) -> str | None:
@@ -154,10 +167,12 @@ async def execute_run(
     llm: LLMAdapter | None = None,
     run_id: str | None = None,
     eval_label: str | None = None,
+    task: Task | None = None,
 ) -> RunResult:
+    """Run one task. `task` overrides the benchmark lookup (free-form instructions from the Playground)."""
     settings = get_settings()
     model = req.model or settings.default_model
-    task = TASKS[req.task_id]
+    task = task or TASKS[req.task_id]
     config = {
         "catalog_size": req.catalog_size,
         "cache_key_strategy": settings.cache_key_strategy,
@@ -275,7 +290,9 @@ async def execute_run(
 
                 exposed = {t.name for t in tools}
                 result.policy, result.tools_exposed = alloc.policy, len(tools)
-                result.tool_recall = len(exposed & set(task.gold_tools)) / len(task.gold_tools)
+                result.tool_recall = (
+                    len(exposed & set(task.gold_tools)) / len(task.gold_tools) if task.gold_tools else None
+                )
                 side_effects = {t.name: t.side_effect for t in registry.tools}
                 # The cache key names the part of the prompt meant to be shared: the core when one is used.
                 prefix_hash = stable_prefix_hash(prefix_tools if prefix_tools is not None else tools)

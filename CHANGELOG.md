@@ -1,5 +1,44 @@
 # Changelog
 
+## v1.1.0: Playground and conversation runtime (2026-12-06)
+
+### Why
+The benchmark proves the agent results, but TokenOS is meant as a general runtime. A user
+should be able to bring any document, any question and any task and watch the budget being
+managed live. Long conversations are where the problem is worst: the context grows every turn,
+and both cost and answer quality suffer.
+
+### Added
+- **Playground page** (dashboard → Playground):
+  - **Chat with any PDF, TXT or MD file**, or with none, on the real model or the offline mock.
+    Each question runs through TokenOS and a full-context baseline side by side.
+  - **Live charts:** context per turn, this turn's budget per component, cumulative cost, and
+    the decisions TokenOS made.
+  - **Batch questions** to play a long conversation in one click, and a CSV download.
+  - **An agent tab** for *any* free-form instruction on the tools, with a catalogue of up to
+    278 tools.
+- **Conversation runtime** (`tokenos/chat/`):
+  - **Document loading and chunking**, page-aware.
+  - **Hybrid retrieval** (BM25 + embeddings, RRF) over passages and past turns.
+  - **A per-turn controller** (`QUICK` / `LOOKUP` / `ANALYTIC` / `+FOLLOW_UP`), setting
+    retrieval depth, effort and output reserve.
+  - **A session** whose context is **append-only between compactions**, so the provider
+    caches it, and is compacted into memory notes, relevant passages and recent turns when a
+    budget fills.
+- **Free-form agent tasks:** `execute_run(..., task=freeform_task(text))`. There is no
+  checker; tool recall is reported as unknown.
+- **The mock model answers plain conversations** (extractive stand-ins), and the OpenAI
+  adapter sends no `tools` field when there are none.
+- The dashboard uses page navigation (Results, Playground).
+- `pypdf` dependency. 11 new tests (82 in all).
+
+### Found while building it
+The first conversation design (memory notes rebuilt every turn) used 66% fewer tokens but cost
+13% *more* than the baseline. Changing the prompt every turn defeated the provider cache,
+which is the v0.1 lesson again. An append-only context with occasional compaction, and input
+shares that stay fixed across turns, brought it to −63% tokens and −17% cost on a ~7k-token
+document, and −82% / −40% on an ~18k-token one (mock, 20 turns).
+
 ## v1.0.0: final project release (2026-12-06)
 
 ### Why

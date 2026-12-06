@@ -1,11 +1,19 @@
 # TokenOS
 
-**A budget-aware runtime for LLM agents.** For every LLM call, TokenOS decides which tools
-the model sees, how much history it keeps and how much reasoning effort it uses. It also
-decides how to lay the prompt out so the provider's prompt cache pays off. Every token and
-every dollar is recorded against the provider's own usage report.
+**A budget-aware runtime for LLM agents and long conversations.** TokenOS does not invent a
+new optimisation for each part of a prompt. It binds existing techniques together under one
+runtime that manages the token budget live. The techniques are tool retrieval, RAG,
+conversation memory, result compaction, effort control and prompt caching.
 
-Final-year B.Tech (AIML) major project · **v1.0.0** · [CHANGELOG](CHANGELOG.md) ·
+For every LLM call, TokenOS decides:
+- which tools and passages the model sees;
+- how much history it keeps, and in what form;
+- how much reasoning effort it uses;
+- how to lay the prompt out so the provider's cache pays off.
+
+Every token and every dollar is recorded against the provider's own usage report.
+
+Final-year B.Tech (AIML) major project · **v1.1.0** · [CHANGELOG](CHANGELOG.md) ·
 [Evaluation method](docs/EVALUATION.md) · [Demo script](docs/DEMO.md)
 
 ---
@@ -13,7 +21,7 @@ Final-year B.Tech (AIML) major project · **v1.0.0** · [CHANGELOG](CHANGELOG.md
 ## The problem
 
 A tool-using agent normally sends the definition of *every* tool on *every* call. With 25
-tools that is a few thousand tokens per call; with 250 tools it is ~17,000. Cost grows with
+tools that is about 2,000 tokens per call; with 250 tools it is about 13,000. Cost grows with
 the size of the tool catalogue, not with the difficulty of the task.
 
 The obvious fix is to send only the tools the task needs. Our first real-model run showed
@@ -37,22 +45,43 @@ cache minimum, or a shared opening reused by every run. It picks the cheapest of
 
 ## Results
 
+### Final experiment: GPT-5.6 Luna (`results/luna-v1.0`)
+
+67 tasks × 3 catalogue sizes × 3 modes = 603 real-model runs. **Every run succeeded (603/603).**
+Cost per 1,000 successful tasks, and the paired change against the baseline with a
+task-level bootstrap 95% CI:
+
+| Tools | Baseline | TokenOS lean (no cache planner) | **TokenOS cache-aware** |
+|---|---|---|---|
+| 25 | $0.428 · 7,521 tok · 92% cached | $0.714 · **+67%** [+60, +75] · 26% cached | **$0.424 · −1% [−7, +6]** · 5,289 tok · 83% cached |
+| 100 | $0.705 · 20,833 tok · 97% cached | $0.703 · −0% [−5, +4] · 23% cached | **$0.535 · −24% [−29, −19]** · 5,836 tok · 75% cached |
+| 250 | $1.265 · 47,680 tok · 98% cached | $0.704 · −44% [−48, −42] · 23% cached | **$0.568 · −55% [−59, −52]** · 5,805 tok · 72% cached |
+
+(tok = tokens per successful task.)
+
+- **Sending fewer tools is not enough.** Without the cache planner, TokenOS costs 67% more
+  than the baseline at 25 tools. Its prompts stay under the 1,024-token cache minimum,
+  which is the v0.1 finding at larger scale.
+- **The cache planner removes that penalty.** At 25 tools, cache-aware TokenOS costs the
+  same as the baseline (the CI includes zero) while sending 30% fewer tokens.
+- **The saving grows with the catalogue:** 24% cheaper at 100 tools and 55% at 250.
+  Success is unchanged throughout.
+- **The real cache share is lower than simulated:** 72–83% on Luna against ~90% in the
+  mock. That is why the real savings are smaller than the mock's (−22%, −48% and −70%).
+  The shared core is not always warm in the provider's cache.
+
 ### Harness check: mock model calibrated to Luna (`results/v1.0-mock-sweep`)
 
-67 tasks, all solved by every mode. Cost per 1,000 successful tasks, and the paired change
-against the baseline with a task-level bootstrap 95% CI:
+| Tools | Baseline | TokenOS lean | TokenOS cache-aware |
+|---|---|---|---|
+| 25 | $0.562 | $0.782 · +39% [+33, +46] | $0.437 · −22% [−26, −18] |
+| 50 | $0.665 | $0.765 · +15% [+10, +21] | $0.435 · −35% [−38, −31] |
+| 100 | $0.862 | $0.765 · −11% [−16, −7] | $0.450 · −48% [−51, −45] |
+| 250 | $1.449 | $0.772 · −47% [−50, −44] | $0.441 · −70% [−72, −67] |
 
-| Tools | Baseline | TokenOS lean (v0.1 behaviour) | **TokenOS cache-aware** | Cache hit (cache-aware) |
-|---|---|---|---|---|
-| 25 | $0.562 | $0.782 · +39% [+33, +46] | **$0.437 · −22% [−26, −18]** | 90% |
-| 50 | $0.665 | $0.765 · +15% [+10, +21] | **$0.435 · −35% [−38, −31]** | 91% |
-| 100 | $0.862 | $0.765 · −11% [−16, −7] | **$0.450 · −48% [−51, −45]** | 89% |
-| 250 | $1.449 | $0.772 · −47% [−50, −44] | **$0.441 · −70% [−72, −67]** | 90% |
-
-The mock reproduces Luna's token counts per prompt part and its cache rule. It also
-reproduces the real v0.1 finding: the lean layout is more expensive at small catalogues.
-Cache-aware TokenOS costs about the same at every catalogue size. **These are simulator
-numbers. The real-model run below is the result to report.**
+The mock reproduces the *direction* of every real result (lean is worse at small
+catalogues; cache-aware is best everywhere). It overstates the size of the saving because
+its cache never misses.
 
 ### What the real-model checks taught us
 
@@ -63,8 +92,9 @@ numbers. The real-model run below is the result to report.**
 | `luna-check` | The cache rule is exactly as modelled, and runs share cache when the prefix and `prompt_cache_key` match | The shared-core layout (v0.2.2) |
 | `luna-check` | One task was ambiguous ("refund the oldest order if eligible") | Task reworded |
 | `luna-check3` (12 tasks) | Success 12/12, but **+52% cost** and only 30% cache. The learned calibration had been fitted on 400 calls planned with *older* factors, so it shrank tool-schema estimates twice and every run chose the lean layout | Calibration now learns only from the current version's calls and is bounded to 0.8–1.25 (v1.0) |
+| `luna-v1.0` (603 runs) | Cost parity at 25 tools, −24% at 100, −55% at 250, all tasks solved. Real cache share is 72–83%, against ~90% simulated | Future work: keep the shared core warm, and model cache misses in the planner |
 
-### Final real-model experiment (to run)
+### Reproduce
 
 ```bash
 docker compose exec worker python -m tokenos.eval.cli --model gpt-5.6-luna \
@@ -72,8 +102,44 @@ docker compose exec worker python -m tokenos.eval.cli --model gpt-5.6-luna \
 docker compose exec worker python -m tokenos.eval.report results/luna-v1.0 --markdown
 ```
 
-That is 603 runs (about an hour) costing roughly $1–2. Paste the Markdown table here.
-[docs/EVALUATION.md](docs/EVALUATION.md) lists the questions it answers.
+## The Playground: any document, any task, live
+
+Open **Playground** in the dashboard (`localhost:8501`). Give the model **any PDF, TXT or
+Markdown file** and ask anything, or give it **any instruction** for the tools. Every message
+runs through TokenOS and through a full-context baseline on the same model, side by side.
+Live charts show:
+- the context sent each turn;
+- this turn's budget per component;
+- the conversation's cumulative cost.
+
+**Why it matters: long conversations.** A normal chat sends the whole document and every
+previous turn again on every turn. Context grows without limit, and model quality falls as
+input grows: models use the middle of long contexts poorly ("Lost in the Middle", Liu et al.,
+TACL 2024), and reliability drops with input length even on simple tasks ("Context Rot",
+Chroma, 2025). TokenOS keeps every turn inside a fixed budget, however long the conversation
+runs.
+
+**How TokenOS runs a conversation** (`tokenos/chat/`):
+
+| Technique bound in | What TokenOS does with it |
+|---|---|
+| **Per-turn controller** | Classifies each question (`QUICK`, `LOOKUP`, `ANALYTIC`, `+FOLLOW_UP`) and sets how many new passages to fetch, the reasoning effort and the output reserve. Input shares stay fixed, so the layout never changes just because the question type did |
+| **RAG** (BM25 + embeddings, RRF) | Fetches only passages that are relevant and *not already in context* |
+| **Context memory** | Keeps the newest turns word for word. Older turns become short extractive notes, with relevant ones first, at no extra LLM cost |
+| **Prompt caching** | The context is **append-only**: each turn adds its new passages and its question to the end, so the whole previous prompt is reused from the cache |
+| **Compaction** | When the per-turn cap or a component's budget would be exceeded, the context is rebuilt: memory notes, the passages this question needs, and the newest turns. It keeps only part of each budget, so the next compaction is several turns away |
+
+Mock-model check over a 20-turn conversation with long answers (`tests/test_chat.py`):
+
+| Document | Tokens vs baseline | Cost vs baseline | Largest TokenOS turn | Baseline's last turn |
+|---|---|---|---|---|
+| ~7k tokens | −63% | −17% | 5.7k | 13.9k |
+| ~18k tokens | −82% | −40% | 5.6k | 25.2k |
+
+The same pattern as the tool benchmark: savings grow with the size of the context. With a
+short document the baseline's unchanging prompt is cheap to cache. There is also a practical
+point: OpenAI typically clears a cache after 5–10 minutes of inactivity, so in a human-paced
+chat the baseline often pays full price for its whole context.
 
 ## How it works
 
@@ -148,10 +214,10 @@ One run, step by step:
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.lock -r requirements-dev.lock && pip install --no-deps -e .
-pytest -q                                                   # 71 tests, offline (2 live ones skip)
+pytest -q                                                   # 82 tests, offline (2 live ones skip)
 python -m tokenos.demo                                      # one task, baseline vs TokenOS, explained
 python -m tokenos.eval.cli --catalog-sizes 25,250 --modes baseline,tokenos_lean,tokenos
-streamlit run apps/dashboard/app.py                         # http://localhost:8501
+streamlit run apps/dashboard/app.py                         # http://localhost:8501 (Results, Playground)
 ```
 
 ### Full stack with Docker Compose
@@ -217,8 +283,11 @@ appears on your machine. Databases from older versions are migrated automaticall
 
 ## Limitations
 
-- **The headline numbers are from a simulator** until the `luna-v1.0` run is done. The
-  mock never calls a distractor, so distractor confusion is measured only on real models.
+- **The real cache share is below the simulated one** (72–83% against ~90%), so the planner's
+  expected savings are optimistic. It assumes the shared core is always warm. The mock never
+  calls a distractor, so distractor confusion is measured only on real models.
+- **No saving at small catalogues.** At 25 tools, cache-aware TokenOS matches the baseline's
+  cost; it does not beat it.
 - **Single provider.** Token factors and the cache rule were measured on GPT-5.6 Luna.
   Terra is assumed to match (UNVERIFIED); other providers need their own factors.
 - **The shared core needs history.** It needs about ten prior TokenOS runs before it
@@ -229,6 +298,9 @@ appears on your machine. Databases from older versions are migrated automaticall
 - **Hashing embedder by default.** It captures vocabulary, not meaning. The
   near-duplicate threshold (cosine 0.88) is tuned for it, and `TOKENOS_EMBEDDER=openai`
   would need retuning.
+- **The conversation runtime is demonstrated, not benchmarked.** The Playground's RAG,
+  memory and compaction are measured for tokens and cost. Answer quality has no
+  ground-truth test set yet; you judge it by comparing the two answers side by side.
 - **Synthetic tasks.** The tasks are templated and the sandbox is synthetic. They are
   realistic in structure but not drawn from real user traffic.
 - **No production hardening.** There is no authentication on the API, no confirmation
@@ -236,12 +308,15 @@ appears on your machine. Databases from older versions are migrated automaticall
 
 ## Future work
 
+- **Close the gap between simulated and real cache share:** measure cache misses per
+  layout from `calls.csv`, price them into the planner, and keep the shared core warm.
 - **Learn more from logged usage:** history growth per call, reasoning reserves and
   expected calls per intent, instead of fixed defaults.
 - **Re-budget during the run** and set effort per step. Output is now the largest cost
   component.
-- **A document domain with RAG**, using pgvector, and a gate that decides when retrieval
-  is worth its tokens.
+- **A question-answering benchmark for the conversation runtime** (questions with known
+  answers over long documents), so its savings come with an accuracy number. Also an
+  LLM-written memory summary, compared against the extractive notes.
 - **Public benchmarks** (ToolHop, HotpotQA subsets), dev/test splits and a learned
   (bandit) controller.
 - **Security:** redaction, injection tests, a confirmation gate, rate limits and auth.
@@ -253,9 +328,10 @@ tokenos/            runtime: controller, tools/, cache, calibration, compiler, l
 tokenos/envs/       sandbox state, MCP servers, distractor catalogue, 67 tasks with checkers
 tokenos/llm/        mock (Luna-calibrated) and OpenAI Responses adapters
 tokenos/eval/       eval CLI, shared statistics, charts, HTML/Markdown report
+tokenos/chat/       conversation runtime: documents, hybrid retrieval, per-turn controller, append-only session
 tokenos/demo.py     one-task explanation for live demos
-apps/api, apps/dashboard
-tests/              71 tests (2 live tests skipped without an API key)
+apps/api, apps/dashboard (Results and Playground pages)
+tests/              82 tests (2 live tests skipped without an API key)
 results/            evaluations: luna-v0.1, luna-check, v1.0-mock-sweep, ...
 docs/               EVALUATION.md (method), DEMO.md (presentation script)
 ```

@@ -53,11 +53,12 @@ class OpenAIResponsesAdapter:
             "model": req.model,
             "instructions": req.system,
             "input": items,
-            "tools": [tool_wire_format(t) for t in req.tools],
             "reasoning": {"effort": req.effort},
             "max_output_tokens": req.max_output_tokens,
             "store": False,
         }
+        if req.tools:  # a plain conversation sends no tools at all
+            body["tools"] = [tool_wire_format(t) for t in req.tools]
         if req.cache_key:
             body["prompt_cache_key"] = req.cache_key
         return body

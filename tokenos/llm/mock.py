@@ -73,6 +73,18 @@ class MockLLM:
         cached = self._cached_tokens(request.cache_key, serialized, parts)
 
         obs = self._observations(request)
+        if not request.tools:  # plain conversation (the Playground's chat): an extractive answer
+            text = self._chat_answer(request)
+            out = REASONING_BASE[request.effort] + count_text(text, "mock") + 5
+            return LLMResponse(
+                text=text,
+                usage=Usage(
+                    input_tokens=input_tokens,
+                    cached_input_tokens=cached,
+                    output_tokens=out,
+                    reasoning_tokens=REASONING_BASE[request.effort],
+                ),
+            )
         try:
             calls = self._next_calls(request, obs)
             answer_tokens = sum(count_json({"name": c.name, "arguments": c.arguments}, "mock") + 12 for c in calls)
@@ -115,8 +127,24 @@ class MockLLM:
             if m.kind == "tool_call" and m.tool_call:
                 parts.append((json.dumps({"call": m.tool_call.name, "args": m.tool_call.arguments}), "trajectory"))
             else:
-                parts.append((m.content, "text" if i == 0 else "trajectory"))
+                # Prose (a chat, or the task) counts as text; JSON tool results as trajectory.
+                parts.append((m.content, "text" if i == 0 or not req.tools else "trajectory"))
         return parts
+
+    @staticmethod
+    def _chat_answer(req: LLMRequest) -> str:
+        """Offline stand-in for a chat answer: the context sentence that best matches the question."""
+        question = req.messages[-1].content if req.messages else ""
+        q = {w for w in re.findall(r"[a-z0-9]+", question.lower()) if len(w) > 3}
+        best, best_score = "", 0
+        for m in req.messages[:-1]:
+            for sent in re.split(r"(?<=[.!?])\s+", m.content):
+                score = len(q & set(re.findall(r"[a-z0-9]+", sent.lower())))
+                if score > best_score:
+                    best, best_score = sent.strip(), score
+        if not best:
+            return "(offline mock) I have nothing in context that answers this."
+        return "(offline mock) " + " ".join(best.split()[:60])
 
     def _cached_tokens(self, key: str | None, serialized: str, parts: list[tuple[str, str]] | None = None) -> int:
         if not key:

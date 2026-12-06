@@ -1,6 +1,6 @@
 [project]
 name = "tokenos"
-version = "1.0.0"
+version = "1.1.0"
 description = "Budget-aware runtime for token-efficient LLM agents"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -19,6 +19,7 @@ dependencies = [
   "streamlit",
   "pandas",
   "plotly",
+  "pypdf",
 ]
 
 [project.optional-dependencies]
