@@ -12,10 +12,10 @@ and both cost and answer quality suffer.
 - **Playground page** (dashboard → Playground):
   - **Chat with any PDF, TXT or MD file**, or with none, on the real model or the offline mock.
     Each question runs through TokenOS and a full-context baseline side by side.
-  - **Live charts:** context per turn, this turn's budget per component, cumulative cost, and
-    the decisions TokenOS made.
+  - **Live charts:** what each turn sends, where each dollar goes, and the last turn's budget,
+    plus the decisions TokenOS made.
   - **Batch questions** to play a long conversation in one click, and a CSV download.
-  - **An agent tab** for *any* free-form instruction on the tools, with a catalogue of up to
+  - **A Task mode** for *any* free-form instruction on the tools, with a catalogue of up to
     278 tools.
 - **Conversation runtime** (`tokenos/chat/`):
   - **Document loading and chunking**, page-aware.
@@ -29,8 +29,58 @@ and both cost and answer quality suffer.
   checker; tool recall is reported as unknown.
 - **The mock model answers plain conversations** (extractive stand-ins), and the OpenAI
   adapter sends no `tools` field when there are none.
-- The dashboard uses page navigation (Results, Playground).
-- `pypdf` dependency. 11 new tests (82 in all).
+- **Dashboard pages and layout.** Playground (opens first) and Results. The Playground has:
+  - one composer card: a message box with **+** to attach a document, a Chat/Task switch, a
+    Long-chat batch, Settings and the model picker;
+  - headline tiles, then the charts: a stacked-area context chart with the baseline line,
+    where each dollar goes, and the last turn's budget;
+  - then the conversation (newest first) and the decision panel.
+- **A light/dark switch** at the top right of every page. The choice is kept in the URL; the
+  page reloads once and the conversation is kept on the server.
+- `pypdf` dependency. Tests for the conversation runtime (95 in all, 2 live ones skip).
+
+### Fixed after the first real Playground session (a 6-page syllabus on Luna)
+- "Explain each topic" questions got only the top 8 of 14 passages, so TokenOS's answer stopped
+  partway through the syllabus. The fixes:
+  - a new **`COVERAGE` policy** for "all / each / every / whole … topics / units / document"
+    questions fills the document budget, in reading order;
+  - a document that **fits its budget is sent whole** once and then reused from the cache;
+  - the controller matches **word stems**, so a typo ("explainn") no longer drops a question to
+    `QUICK`.
+- **Output ceilings were too tight.** A 1,012-token ceiling cut a follow-up answer twice (and
+  billed both calls), and the baseline's 3,448-token ceiling cut its first answer. Ceilings are
+  now generous, since unused output costs nothing, and a retry gets at least 9,000 tokens.
+- **Compaction is cache-aware: only the per-turn cap triggers it.** Compacting whenever a
+  component passed its share threw the provider cache away on a short document, and a real
+  6-turn chat used 13% fewer tokens but cost 5% more. Below the cap TokenOS now appends, so a
+  short chat costs no more than the baseline. Over long chats and long documents the context
+  stays bounded and the savings hold (mock, 18 turns: −63% tokens / −21% cost on ~8k tokens,
+  −82% / −45% on ~20k).
+- **One reasoning effort per conversation.** OpenAI's caching guide says changing
+  `reasoning.effort` rewrites the hidden system instructions and can lose the cached prefix.
+  TokenOS used to vary it per question (low / medium), so in short Q&A, where cost is almost all
+  input, it paid full price where the baseline was cached. Effort is now chosen once per
+  conversation (Settings), and retries keep it too.
+- **Whole document when cheaper than retrieval** (first version; replaced by the priced layout
+  below). A document up to 60% of the per-turn cap was sent whole and then read from the cache. Retrieval pays full price for each turn's new
+  passages and only wins on larger documents. The document now opens the prompt, so its cached
+  prefix survives compactions.
+- **Token utilization (answer tokens per dollar) is now the objective.** Prices are fixed per
+  token, so TokenOS raises the share of each dollar that buys the answer:
+  - **Priced document layout:** whole document (cached) against retrieval (new passages at full
+    price), quoted once per document so the layout never flips mid-conversation.
+  - **Low reasoning effort for TokenOS by default:** hidden reasoning is billed as output but is
+    not answer. The baseline keeps the usual medium.
+  - **Visible answer tokens are measured separately from reasoning.**
+
+  The Playground shows *Answer tokens per $* and *Where each dollar goes* (new input, cached
+  input, hidden reasoning, answer). Over 18 mock turns that is 1.24× more answer per dollar on a
+  ~9k-token document and 1.80× on a ~22k-token one; a 37-page document gave 2.4× over 6 turns;
+  small documents stay at parity.
+- **What is sent stays under the per-turn cap.** The cap check keeps 3% headroom, since the learned
+  estimate scale lags the provider's count by a few percent (a turn had reached 8,043 of 8,000).
+- **Estimates are corrected per conversation** from the provider's counts (PDF text with tables
+  tokenized 25% heavier than estimated), so budget checks hold in real tokens.
 
 ### Found while building it
 The first conversation design (memory notes rebuilt every turn) used 66% fewer tokens but cost

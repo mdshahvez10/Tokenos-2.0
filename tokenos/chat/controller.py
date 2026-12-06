@@ -22,18 +22,31 @@ PER_TURN_CAP = 8000  # a conversation carries more prose than a tool call
 # What the controller varies per turn is how much new evidence to fetch (rag_k), the reasoning
 # effort and the output reserve, and whether the context must be compacted.
 SHARES = {"system": 0.04, "document": 0.40, "memory": 0.12, "recent": 0.38, "question": 0.06}
+# Output reserves are generous on purpose: max_output_tokens is only a ceiling (unused tokens
+# cost nothing), while an answer cut off by a tight ceiling costs a whole extra call and still
+# loses the answer. Reasoning spend is controlled by the effort level instead.
 POLICIES: dict[str, dict] = {
-    "QUICK": {"rag_k": 3, "effort": "low", "answer_reserve": 500},
-    "LOOKUP": {"rag_k": 5, "effort": "low", "answer_reserve": 800},
-    "ANALYTIC": {"rag_k": 8, "effort": "medium", "answer_reserve": 1400},
+    "QUICK": {"rag_k": 3, "effort": "low", "answer_reserve": 1200},
+    "LOOKUP": {"rag_k": 5, "effort": "low", "answer_reserve": 2000},
+    "ANALYTIC": {"rag_k": 8, "effort": "medium", "answer_reserve": 3500},
+    # "Explain every topic", "summarise the whole document": fill the document budget instead of top-k.
+    "COVERAGE": {"rag_k": 10**6, "effort": "medium", "answer_reserve": 7000},
 }
 
 _FOLLOW_UP = re.compile(
     r"\b(it|that|this|those|these|they|them|its|their|above|earlier|previous|again|you said|tell me more)\b", re.I
 )
-_ANALYTIC = re.compile(
-    r"\b(compare|contrast|summari[sz]e|summary|explain|why|analy[sz]e|evaluate|discuss|pros|cons|difference|"
-    r"implications?|critique|assess|derive|prove|design|plan|step[- ]by[- ]step|in detail|trade-?offs?)\b",
+_ANALYTIC = re.compile(  # word stems, so a typo such as "explainn" or "summarise" vs "summarize" still matches
+    r"\b(compar|contrast|summar|explain|describ|elaborat|why\b|analy|evaluat|discuss|pros\b|cons\b|differen|"
+    r"implication|critiqu|assess|derive|prove|design|plan\b|step[- ]by[- ]step|in detail|trade-?off|teach|walk me)",
+    re.I,
+)
+_COVERAGE = re.compile(
+    r"\b(all|each|every|whole|entire|complete|full|overall)\b[^.?!]{0,40}?"
+    r"\b(topics?|units?|modules?|sections?|chapters?|parts?|points?|concepts?|questions?|document|syllabus|pdf|"
+    r"file|content|paper|report|book)\b"
+    r"|\b(summar\w*|overview|outline)\b[^.?!]{0,30}?\b(document|pdf|file|syllabus|paper|report|chapter|unit|book)\b"
+    r"|\blist (all|every)",
     re.I,
 )
 
@@ -45,6 +58,7 @@ class TurnFeatures:
     analytic: bool
     multi_part: bool
     has_document: bool
+    coverage: bool = False
 
 
 @dataclass(frozen=True)
@@ -56,6 +70,10 @@ class TurnBudget:
     reasoning_reserve: int
     answer_reserve: int
     features: TurnFeatures
+
+    @property
+    def coverage(self) -> bool:
+        return self.policy.startswith("COVERAGE")
 
     @property
     def max_output_tokens(self) -> int:
@@ -70,12 +88,15 @@ def features(question: str, has_document: bool) -> TurnFeatures:
         analytic=bool(_ANALYTIC.search(question)),
         multi_part=question.count("?") > 1 or len(re.findall(r"\band\b|;", question, re.I)) >= 2,
         has_document=has_document,
+        coverage=bool(_COVERAGE.search(question)),
     )
 
 
 def allocate(question: str, has_document: bool, cap: int = PER_TURN_CAP) -> TurnBudget:
     f = features(question, has_document)
-    if f.analytic or f.multi_part or f.words > 40:
+    if f.coverage and has_document:
+        policy = "COVERAGE"
+    elif f.analytic or f.multi_part or f.words > 40:
         policy = "ANALYTIC"
     elif f.words <= 12 and not f.multi_part:
         policy = "QUICK"
@@ -84,7 +105,7 @@ def allocate(question: str, has_document: bool, cap: int = PER_TURN_CAP) -> Turn
     tpl = POLICIES[policy]
     shares = dict(SHARES)
     rag_k = tpl["rag_k"]
-    if f.follow_up:  # "what about its cost?" leans on the conversation more than on new passages
+    if f.follow_up and policy != "COVERAGE":  # "what about its cost?" leans on the conversation
         rag_k = max(1, rag_k // 2)
     if not has_document:  # nothing to retrieve: the conversation gets that room
         shares["recent"] += shares["document"] * 0.65

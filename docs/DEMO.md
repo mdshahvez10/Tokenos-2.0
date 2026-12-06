@@ -14,10 +14,12 @@ project folder.
       works well. The longer it is, the clearer the effect. Write 12–15 questions about it in
       a text file, one per line. Include a few follow-ups ("what about its limitations?") and
       one "summarise everything we discussed".
-- [ ] Rehearse once: Playground → upload → paste the questions → **Run all**. It takes a few
-      minutes on Luna and costs a few US cents.
-- [ ] Open <http://localhost:8501>: *Results* with `luna-v1.0` selected, and *Playground* in a
-      second tab.
+- [ ] Rehearse once: Playground → attach the PDF with **+** in the message box and send a first
+      question → **Long chat** → paste the questions → **Run all**. It takes a few minutes on
+      Luna and costs a few US cents.
+- [ ] Open <http://localhost:8501>: the Playground opens first. Open *Results* (sidebar) with
+      `luna-v1.0` selected in a second tab. The switch at the top right toggles light and dark;
+      the conversation is kept.
 - [ ] Have a backup report that opens without internet:
       `docker compose exec worker python -m tokenos.eval.report results/luna-v1.0 --offline`.
 - [ ] Optional: compare the luna-v1.0 day's cost in your OpenAI usage dashboard with the
@@ -35,26 +37,34 @@ project folder.
 
 ### 2. Live: a long conversation with a document (4 minutes)
 
-Playground → *Chat with a document*. Upload the PDF and note the caption: *N pages · ~X tokens.
-The baseline sends all of it on every turn.* Open *Play a long conversation*, paste your
-questions, and click **Run all**.
+In the Playground, in *Chat* mode, attach the PDF with **+** in the message box and send a first
+question. The box shows *name · N pages · ~X tokens*; the baseline sends all of it every turn.
+Open **Long chat**, paste your questions and click **Run all**. The model picker sits in the
+same box, and **Settings** holds the per-turn cap, TokenOS's reasoning effort (low by default)
+and *New conversation*.
 
-While it runs, explain what happens on every turn:
-1. The **controller** classifies the question and sets this turn's effort and how many
-   passages to fetch.
+While it runs, explain what happens:
+0. Once per document, TokenOS **prices the layout**: the whole document (cached after the first
+   turn) against retrieval. Small documents go whole; long ones use retrieval.
+1. The **controller** classifies each question and sets how many passages to fetch and the
+   output reserve.
 2. **RAG** adds only the relevant passages that aren't in context yet.
 3. **Memory** keeps the newest turns word for word and older turns as short notes.
 4. Everything is **append-only**, so the provider caches the whole previous prompt.
-5. When a budget fills up, TokenOS **compacts** once and carries on.
+5. Only when the next turn would pass the per-turn cap does TokenOS **compact** once and carry on.
 
-Then point at:
-- **The context chart:** the baseline line climbs with every turn; TokenOS stays below
-  its cap and saw-tooths at each compaction.
-- **The tiles:** tokens and cost compared with the baseline for the whole conversation.
-- **This turn's budget:** each component, used against its budget.
-- **The answers side by side:** let the examiners compare them; TokenOS answered from a fraction of the context.
-- **"What TokenOS decided on the last turn":** the policy, passages, memory notes and
-  compactions.
+Then point at, top to bottom:
+- **The tiles:** input tokens, input cost and total cost against the baseline for the whole
+  conversation, **answer tokens per $**, and the context sent this turn.
+- **"What each turn sends to the model":** TokenOS's context stacked by component
+  (system, memory, document, recent turns, question) under its cap, with the baseline's
+  whole-context line far above it. Hover to read every component for a turn.
+- **"Where each dollar goes":** new input, cached input, hidden reasoning and answer, for each
+  side. The headline is the share of the dollar that reaches the answer.
+- **Last turn's budget:** each component, used against its budget.
+- **The conversation** (newest turn on top): the two answers side by side. Let the examiners
+  compare them; TokenOS answered from a fraction of the context.
+- **"What TokenOS decided":** the policy, passages, memory notes and compactions.
 
 > In long conversations, more context isn't just more expensive. Model accuracy drops as input
 > grows ("Lost in the Middle", "Context Rot"). TokenOS keeps every turn bounded, however long
@@ -62,10 +72,12 @@ Then point at:
 
 ### 3. Live: an agent task (1 minute)
 
-Playground → *Agent task*. Type any instruction, for example *"Check Aarav Shah's orders,
-cancel the one that is still pending and book a 15-minute follow-up call on 2026-11-06 at
-11:00"*, with the catalogue at 250 tools. Click **Run**, then show the tools TokenOS chose
-out of 250, and the tokens and cost against the baseline.
+Switch the pill under the box to **Task**, set the tool catalogue to 250 in **Settings**, and type
+any instruction, for
+example *"Check Aarav Shah's orders, cancel the one that is still pending and book a 15-minute
+follow-up call on 2026-11-06 at 11:00"*. Then show the tools TokenOS chose out of 250, the tiles
+(tokens and cost against the baseline) and each mode's per-call chart. **Sandbox data** lists
+the customers and products you can refer to.
 
 ### 4. The measured results (3 minutes)
 
@@ -112,7 +124,8 @@ because it broke caching. The orchestrator prices the whole prompt, so the savin
 instead of cancelling.
 
 **Why is TokenOS still cheaper at large scale if the baseline is cached?**
-Cached tokens still cost 10%, and caches expire after minutes of inactivity. At 250 tools the
+Cached tokens still cost 10% of the price, and a cache can be lost (a changed prefix, or 30 minutes
+idle on GPT-5.6). At 250 tools the
 baseline sends about 13k input tokens per call; TokenOS sends about 1.5k. In a long chat over a long document
 the gap grows every turn.
 
@@ -132,13 +145,30 @@ accuracy benchmark is future work.
 
 **Why does the per-turn controller keep input shares fixed?**
 If the layout changed with every question, the context would have to be rebuilt and the
-cache lost. The controller varies what doesn't break the cache: retrieval depth, reasoning
-effort and output length.
+cache lost. The controller varies what doesn't break the cache: retrieval depth and output
+length.
+
+**Why does TokenOS keep one reasoning effort for the whole chat?**
+OpenAI's caching guide says changing `reasoning.effort` rewrites the hidden system instructions
+at the start of the prompt, so the cached prefix can be lost. TokenOS varied effort per question
+at first, and its cache share fell to 42% against the baseline's 72%. Now effort is chosen once
+per conversation, and the per-turn controller varies retrieval depth and output reserve instead.
+
+**What does "token utilization" mean here?**
+Answer tokens per dollar. Every token has a fixed price, and output costs 6× input, so an answer
+token can't be made cheaper. TokenOS spends less on context (a priced document layout, caching,
+retrieval, memory) and on hidden reasoning, so more of each dollar buys the answer. The
+Playground shows *Answer tokens per $* and *Where each dollar goes*.
 
 **What is compaction?**
-When a budget fills, TokenOS rebuilds the context once. Old turns become notes, the passages
+When the next turn would pass the per-turn cap, TokenOS rebuilds the context once. Old turns become notes, the passages
 the current question needs stay, and the newest turns are kept verbatim. Then it is
 append-only again for several turns.
+
+**Why did one turn cost more than the baseline?**
+The two answers are written separately, so their lengths differ by chance, and output costs 6×
+input. Judge one turn by its input cost, and the conversation by answer tokens per $ and the
+trend over turns. With a short document, TokenOS sends it whole and matches the baseline.
 
 **Is TokenOS cheaper at 25 tools?**
 No: it costs the same (−1%, CI −7% to +6%) with 30% fewer tokens. The claim is that the cache
@@ -164,5 +194,6 @@ claims come from the Luna runs.
   2024. <https://aclanthology.org/2024.tacl-1.9/>
 - K. Hong, A. Troynikov, J. Huber, "Context Rot: How Increasing Input Tokens Impacts LLM
   Performance", Chroma technical report, 2025. <https://research.trychroma.com/context-rot>
-- OpenAI, "Prompt Caching in the API" (1,024-token minimum; caches typically cleared after
-  5–10 minutes of inactivity). <https://openai.com/index/api-prompt-caching>
+- OpenAI, Prompt caching guide (1,024-token minimum; GPT-5.6 caches kept 30 minutes after last
+  use by default; changing `reasoning.effort` can rewrite hidden instructions and lose the cached
+  prefix). <https://developers.openai.com/api/docs/guides/prompt-caching>

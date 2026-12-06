@@ -96,7 +96,7 @@ def test_offline_report_embeds_plotly():
 
 def test_dashboard_renders_from_the_results_folder(sweep, monkeypatch):
     monkeypatch.setenv("TOKENOS_RESULTS_DIR", str(sweep))
-    at = AppTest.from_file("../apps/dashboard/app.py", default_timeout=120).run()
+    at = AppTest.from_file("../apps/dashboard/results.py", default_timeout=120).run()
     assert not at.exception, [e.message for e in at.exception]
     assert [m.label for m in at.metric] == ["Baseline (all tools)", "TokenOS lean (v0.1)", "TokenOS cache-aware"]
     assert len(at.tabs) == 6

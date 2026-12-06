@@ -155,8 +155,9 @@ def test_context_is_append_only_between_compactions_and_within_budget():
         if s.compactions == before:  # no compaction: the previous context is an exact prefix (cacheable)
             assert [m for m, _, _ in s._log[: len(prev)]] == prev
         assert r.context_tokens <= s.cap  # what was sent fits the per-turn cap
-        assert r.planned["document"] <= r.budget["document"]
-        assert r.planned["memory"] <= r.budget["memory"]
+        assert r.planned["memory"] <= r.budget["memory"]  # memory changes only at a compaction
+        if s.compactions > before:  # right after a compaction, every component is within its budget
+            assert r.planned["document"] <= r.budget["document"] and r.planned["recent"] <= r.budget["recent"]
         prev = [m for m, _, _ in s._log]
     assert s.compactions >= 1
     assert s.turns[-1].results["tokenos"].decisions["memory_notes"] > 1
@@ -199,6 +200,22 @@ def test_freeform_agent_task_runs_in_both_modes():
         assert r.status == "completed" and r.tool_recall is None and r.eval_reason.startswith("free-form")
 
 
+def test_entry_point_opens_on_the_playground(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("TOKENOS_OPENAI_API_KEY", "")
+    from tokenos.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        at = AppTest.from_file("../apps/dashboard/app.py", default_timeout=120).run()
+        assert not at.exception, [e.message for e in at.exception]
+        assert any("Where should we start?" in m.value for m in at.markdown)  # the landing screen
+        assert at.toggle[0].value is False  # light theme by default; the switch sits in the header
+    finally:
+        get_settings.cache_clear()
+
+
 def test_playground_page_renders_and_answers(monkeypatch):
     from streamlit.testing.v1 import AppTest
 
@@ -212,6 +229,169 @@ def test_playground_page_renders_and_answers(monkeypatch):
         assert at.selectbox[0].value == "mock"  # no key: falls back to the offline model
         at.chat_input[0].set_value("What can you tell me?").run()
         assert not at.exception, [e.message for e in at.exception]
-        assert [m.label for m in at.metric][:3] == ["Turns", "Tokens vs baseline", "Cost vs baseline"]
+        assert [m.label for m in at.metric] == [
+            "Turns",
+            "Input tokens vs baseline",
+            "Input cost vs baseline",
+            "Total cost vs baseline",
+            "Answer tokens per $",
+            "Context this turn",
+        ]
+        assert len(at.get("plotly_chart")) == 3  # context stack, cumulative cost, last turn's budget
+    finally:
+        get_settings.cache_clear()
+
+
+# ------------------------------------------------------------------ coverage questions (found in a real session)
+SYLLABUS = [
+    "Unit 2: Corpus creation. Corpus linguistics. Types of corpora. Treebank annotation. Ambiguity in language. " * 6,
+    "Unit 3: Segmentation. Stemming. Tokenization. Word embedding. Dependency parsing. " * 6,
+    "Unit 4: Hidden Markov model. Viterbi algorithm. N-gram. Perplexity. POS tagging. " * 6,
+]
+
+
+def test_explain_every_topic_is_a_coverage_question_even_with_a_typo():
+    for q in ("what is in the unit 2 explain each topic", "what is in the unit 2 explainn all the topics in it"):
+        b = allocate(q, True)
+        assert b.coverage and b.effort == "medium" and b.max_output_tokens >= 8000
+    assert allocate("Please explainn how HMMs work", True).features.analytic
+
+
+def test_a_document_that_fits_its_budget_is_sent_whole_and_then_reused():
+    from tokenos.chat.documents import Document
+
+    MockLLM.reset_cache()
+    doc = Document("syllabus.pdf", 3, chunk_pages(SYLLABUS))
+    s = ChatSession("mock", doc)
+    for q in ("What is the Viterbi algorithm?", "explain each topic of unit 2", "what about perplexity?"):
+        d = s.ask_sync(q).results["tokenos"].decisions
+        assert d["passages_in_context"] == len(doc.chunks) and d["retrieval"].startswith("whole document")
+    assert [t.results["tokenos"].decisions["context"] for t in s.turns] == ["appended", "reused", "reused"]
+
+
+def test_coverage_on_a_long_document_fills_the_document_budget_in_order():
+    s = ChatSession("mock", long_doc(), run_baseline=False)
+    r = s.ask_sync("Summarise the whole document").results["tokenos"]
+    ids = [x["chunk"] for x in r.decisions["retrieved"]]
+    assert len(ids) > 8 and ids == sorted(ids)  # more than top-k, in reading order
+    assert r.planned["document"] <= r.budget["document"]
+
+
+def test_estimates_are_corrected_from_the_providers_counts():
+    class HeavyTokens(MockLLM):  # a document that tokenizes twice as heavily as estimated
+        async def generate(self, request):
+            r = await super().generate(request)
+            u = r.usage.model_copy(update={"input_tokens": r.usage.input_tokens * 2})
+            return r.model_copy(update={"usage": u})
+
+    s = ChatSession("mock", long_doc(), run_baseline=False, llm=HeavyTokens())
+    for q in QUESTIONS[:4]:
+        s.ask_sync(q)
+    assert 1.6 < s._scale < 2.1
+    for t in s.turns:  # what TokenOS actually sent stays inside the cap in real tokens
+        assert t.results["tokenos"].usage.input_tokens <= s.cap * 1.1
+
+
+def test_a_truncated_answer_is_retried_with_a_large_output_allowance():
+    class CutOnce(MockLLM):
+        calls: list[int] = []
+
+        async def generate(self, request):
+            CutOnce.calls.append(request.max_output_tokens)
+            r = await super().generate(request)
+            return r.model_copy(update={"incomplete": len(CutOnce.calls) == 1})
+
+    s = ChatSession("mock", None, run_baseline=False, llm=CutOnce())
+    r = s.ask_sync("hi").results["tokenos"]
+    assert r.decisions["retried"] and CutOnce.calls[1] >= 9000
+
+
+def test_no_compaction_below_the_cap_so_a_short_chat_costs_no_more_than_the_baseline():
+    # Seen on a real chat over a 6-page syllabus: compacting below the cap threw the cache away
+    # and TokenOS cost 5% more than the baseline. Below the cap TokenOS now just appends.
+    from tokenos.chat.documents import Document
+
+    MockLLM.reset_cache()
+    doc = Document("syllabus.pdf", 3, chunk_pages(SYLLABUS))
+    s = ChatSession("mock", doc, llm=TalkativeLLM())
+    for q in QUESTIONS[:8]:
+        s.ask_sync(q)
+    tot = s.totals()
+    assert s.compactions == 0
+    assert tot["tokenos"]["cost"] <= tot["baseline"]["cost"] * 1.02
+
+
+def test_cost_split_adds_up_to_the_billed_cost():
+    from tokenos.chat.charts import fig_cost_split, turns_frame
+    from tokenos.eval.charts import DARK
+
+    s = ChatSession("mock", long_doc(), llm=TalkativeLLM())
+    for q in QUESTIONS[:3]:
+        s.ask_sync(q)
+    df = turns_frame(s)
+    parts = df[["cost_uncached_input_usd", "cost_cached_input_usd", "cost_reasoning_usd", "cost_answer_usd"]]
+    assert (parts.sum(axis=1) - df["cost_usd"]).abs().max() < 1e-9
+    assert len(fig_cost_split(df, DARK).data) == 4
+
+
+def test_tokenos_buys_more_answer_per_dollar_on_a_long_document():
+    MockLLM.reset_cache()
+    s = ChatSession("mock", long_doc(), llm=TalkativeLLM())
+    for q in QUESTIONS:
+        s.ask_sync(q)
+    tot = s.totals()
+    per_dollar = {m: tot[m]["answer"] / tot[m]["cost"] for m in tot}
+    assert per_dollar["tokenos"] > 1.15 * per_dollar["baseline"]
+
+
+def test_document_layout_is_priced():
+    s = ChatSession("mock", long_doc(), run_baseline=False)
+    d = s.ask_sync("What is the cache planner?").results["tokenos"].decisions
+    prices = d["layout_prices_per_1k_turns"]
+    assert prices["retrieval"] < prices["whole"] and d["retrieval"].startswith("top")
+
+
+def test_reasoning_effort_never_changes_within_a_conversation():
+    # OpenAI: changing reasoning.effort rewrites the hidden instructions and can lose the cached prefix.
+    class Spy(MockLLM):
+        efforts: list[str] = []
+
+        async def generate(self, request):
+            Spy.efforts.append(request.effort)
+            return await super().generate(request)
+
+    s = ChatSession("mock", long_doc(), llm=Spy(), effort="low")
+    for q in ("What is TokenOS?", "Explain the three cache layouts and their trade-offs in detail.", "what about it?"):
+        s.ask_sync(q)
+    # TokenOS: low on every turn, even for an ANALYTIC question; the baseline: medium on every turn
+    assert sorted(Spy.efforts) == ["low"] * 3 + ["medium"] * 3
+
+
+def test_a_small_document_is_sent_whole_and_stays_first_after_compaction():
+    MockLLM.reset_cache()
+    doc = load_document("EVALUATION.md", (ROOT / "docs/EVALUATION.md").read_bytes())  # ~1.7k tokens
+    s = ChatSession("mock", doc, llm=TalkativeLLM())
+    for q in QUESTIONS * 3:
+        s.ask_sync(q)
+        d = s.turns[-1].results["tokenos"].decisions
+        assert d["retrieval"].startswith("whole document") and d["passages_in_context"] == len(doc.chunks)
+        assert s._log[0][1] == "document"  # the document opens the prompt, so compaction keeps its cache
+    assert s.compactions >= 1
+
+
+def test_task_mode_runs_a_free_form_instruction(monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("TOKENOS_OPENAI_API_KEY", "")
+    from tokenos.config import get_settings
+
+    get_settings.cache_clear()
+    try:
+        at = AppTest.from_file("../apps/dashboard/playground.py", default_timeout=120).run()
+        at.button_group[0].set_value("Task").run()  # the Chat | Task pills under the message box
+        assert not at.exception, [e.message for e in at.exception]
+        at.chat_input[0].set_value("Cancel the latest pending order for Aarav Shah.").run()
+        assert not at.exception, [e.message for e in at.exception]
+        assert [m.label for m in at.metric][:2] == ["Tools sent", "LLM calls"]
     finally:
         get_settings.cache_clear()

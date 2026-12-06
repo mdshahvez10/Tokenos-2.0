@@ -104,13 +104,23 @@ docker compose exec worker python -m tokenos.eval.report results/luna-v1.0 --mar
 
 ## The Playground: any document, any task, live
 
-Open **Playground** in the dashboard (`localhost:8501`). Give the model **any PDF, TXT or
-Markdown file** and ask anything, or give it **any instruction** for the tools. Every message
-runs through TokenOS and through a full-context baseline on the same model, side by side.
-Live charts show:
-- the context sent each turn;
-- this turn's budget per component;
-- the conversation's cumulative cost.
+Open the dashboard (`localhost:8501`); the Playground is the first page.
+- **Message box:** **+** attaches **any PDF, TXT or Markdown file**, and the model picker sits
+  inside the box.
+- **Chat | Task pills** under the box: ask about the document, or give **any instruction** to the
+  tools.
+- **Long chat** plays a list of questions in one go. **Settings** holds the per-turn cap,
+  TokenOS's reasoning effort and *New conversation*.
+- A switch at the top right toggles light and dark.
+
+Every message runs through TokenOS and through a full-context baseline on the same model, side
+by side. The page then shows:
+- **Tiles:** input tokens, input cost and total cost against the baseline, **answer tokens per
+  $**, and the context sent this turn.
+- **Charts:** *What each turn sends* (TokenOS stacked by component, against the baseline's whole
+  context), *Where each dollar goes* (new input, cached input, hidden reasoning, answer) and *Last
+  turn's budget*.
+- **The two answers side by side**, and what TokenOS decided.
 
 **Why it matters: long conversations.** A normal chat sends the whole document and every
 previous turn again on every turn. Context grows without limit, and model quality falls as
@@ -119,27 +129,45 @@ TACL 2024), and reliability drops with input length even on simple tasks ("Conte
 Chroma, 2025). TokenOS keeps every turn inside a fixed budget, however long the conversation
 runs.
 
+**The objective is token utilization: answer tokens per dollar.** Every token has a fixed
+price, and an output token costs 6× an input token, so an answer token can't be made cheaper.
+TokenOS spends less on context and on hidden reasoning, so more of every dollar buys the answer.
+
 **How TokenOS runs a conversation** (`tokenos/chat/`):
 
 | Technique bound in | What TokenOS does with it |
 |---|---|
-| **Per-turn controller** | Classifies each question (`QUICK`, `LOOKUP`, `ANALYTIC`, `+FOLLOW_UP`) and sets how many new passages to fetch, the reasoning effort and the output reserve. Input shares stay fixed, so the layout never changes just because the question type did |
+| **Priced document layout** | Once per document, it prices sending the **whole document** (paid once, then read from the cache at 10% of the price) against **retrieval** (each turn's new passages at full price), and keeps the cheaper layout for the whole conversation. Small documents go whole; long ones use retrieval |
+| **Per-turn controller** | Classifies each question (`QUICK`, `LOOKUP`, `ANALYTIC`, `COVERAGE`, `+FOLLOW_UP`) and sets how many new passages to fetch and the output reserve. `COVERAGE` ("explain every topic") fills the document budget in reading order. Input shares stay fixed, so the layout never changes just because the question type did |
 | **RAG** (BM25 + embeddings, RRF) | Fetches only passages that are relevant and *not already in context* |
 | **Context memory** | Keeps the newest turns word for word. Older turns become short extractive notes, with relevant ones first, at no extra LLM cost |
-| **Prompt caching** | The context is **append-only**: each turn adds its new passages and its question to the end, so the whole previous prompt is reused from the cache |
-| **Compaction** | When the per-turn cap or a component's budget would be exceeded, the context is rebuilt: memory notes, the passages this question needs, and the newest turns. It keeps only part of each budget, so the next compaction is several turns away |
+| **Prompt caching** | The context is **append-only**: each turn adds its new passages and its question to the end, so the whole previous prompt is reused from the cache. The document opens the prompt, so its cache survives compactions |
+| **Cache-aware compaction** | Only when the per-turn cap would be exceeded does TokenOS rebuild the context: the document or the passages this question needs, memory notes, and the newest turns. Below the cap, compacting would cost more than the cache it throws away |
+| **Reasoning effort** | Chosen once per conversation (TokenOS defaults to low; the baseline uses medium). Hidden reasoning is billed as output but isn't answer, and changing effort mid-conversation would lose the cache |
+| **Runtime calibration** | Corrects its token estimates from the provider's counts as the chat goes, so budgets hold in real tokens |
 
-Mock-model check over a 20-turn conversation with long answers (`tests/test_chat.py`):
+Simulation with the mock model from `tests/test_chat.py`, 18 turns with long answers:
 
-| Document | Tokens vs baseline | Cost vs baseline | Largest TokenOS turn | Baseline's last turn |
-|---|---|---|---|---|
-| ~7k tokens | −63% | −17% | 5.7k | 13.9k |
-| ~18k tokens | −82% | −40% | 5.6k | 25.2k |
+| Document | Layout chosen | Input tokens | Total cost | Answer tokens per $ | Largest TokenOS turn | Baseline's last turn |
+|---|---|---|---|---|---|---|
+| ~1.5k tokens | whole | 0% | 0% | 1.00× | 7.4k | 7.4k |
+| ~9k tokens | retrieval | −66% | −24% | **1.24×** | 7.7k | 15.6k |
+| ~22k tokens | retrieval | −84% | −48% | **1.80×** | 7.5k | 28.7k |
 
-The same pattern as the tool benchmark: savings grow with the size of the context. With a
-short document the baseline's unchanging prompt is cheap to cache. There is also a practical
-point: OpenAI typically clears a cache after 5–10 minutes of inactivity, so in a human-paced
-chat the baseline often pays full price for its whole context.
+The pattern matches the tool benchmark: the gain grows with the size of the context. With a
+short document the baseline's unchanging prompt is small and cached, so there is nothing to
+save, and TokenOS matches it. The mock gives both sides the same reasoning-token count, so on a
+real model TokenOS's low effort should add to these figures.
+
+Two cache rules from OpenAI's prompt-caching guide shape the design:
+- **Changing `reasoning.effort` rewrites the hidden system instructions** and can lose the
+  cached prefix.
+- **GPT-5.6 keeps a cache for 30 minutes after its last use** by default, so a normal chat stays
+  warm.
+
+**Reading a single turn.** The two answers are written separately, so their lengths differ by
+chance, and output costs 6× input. Total cost can therefore swing either way on one turn. Judge
+TokenOS by input cost, answer tokens per $, and the trend over the conversation.
 
 ## How it works
 
@@ -214,7 +242,7 @@ One run, step by step:
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.lock -r requirements-dev.lock && pip install --no-deps -e .
-pytest -q                                                   # 82 tests, offline (2 live ones skip)
+pytest -q                                                   # 95 tests, offline (2 live ones skip)
 python -m tokenos.demo                                      # one task, baseline vs TokenOS, explained
 python -m tokenos.eval.cli --catalog-sizes 25,250 --modes baseline,tokenos_lean,tokenos
 streamlit run apps/dashboard/app.py                         # http://localhost:8501 (Results, Playground)
@@ -331,7 +359,7 @@ tokenos/eval/       eval CLI, shared statistics, charts, HTML/Markdown report
 tokenos/chat/       conversation runtime: documents, hybrid retrieval, per-turn controller, append-only session
 tokenos/demo.py     one-task explanation for live demos
 apps/api, apps/dashboard (Results and Playground pages)
-tests/              82 tests (2 live tests skipped without an API key)
+tests/              95 tests (2 live tests skipped without an API key)
 results/            evaluations: luna-v0.1, luna-check, v1.0-mock-sweep, ...
 docs/               EVALUATION.md (method), DEMO.md (presentation script)
 ```

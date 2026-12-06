@@ -15,9 +15,8 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from apps.dashboard.ui import chart_theme, header
 from tokenos.eval.charts import (
-    DARK,
-    LIGHT,
     MODE_LABEL,
     MODE_ORDER,
     calls_frame,
@@ -43,7 +42,7 @@ RESULTS_DIR = Path(os.getenv("TOKENOS_RESULTS_DIR", "results"))
 # Runs that ended with an error count as failures, in both sources alike; a banner names the error.
 FINISHED = ("completed", "failed", "budget_exhausted", "error")
 
-theme = DARK if getattr(st.context.theme, "type", None) == "dark" else LIGHT
+theme = chart_theme()
 
 
 def show(fig) -> None:  # noqa: ANN001
@@ -88,8 +87,10 @@ def run_events(run_id: str) -> pd.DataFrame:
     return pd.DataFrame(Store().get_events(run_id))
 
 
-st.title("TokenOS results")
-st.caption("Every chart summarises all runs of the selected evaluation. Costs are USD per 1,000 successful tasks.")
+header(
+    "TokenOS results",
+    "Every chart summarises all runs of the selected evaluation. Costs are USD per 1,000 successful tasks.",
+)
 
 # ---------------------------------------------------------------- filters, one row
 f1, f2, f3, f4 = st.columns([1.1, 1.3, 2.7, 0.9])
